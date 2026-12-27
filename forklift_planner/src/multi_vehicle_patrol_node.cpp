@@ -709,7 +709,7 @@ private:
                     forklift_planner::multi_vehicle::RecoveryMotion::RETREAT;
                 const double motion_sign =
                     forklift_planner::multi_vehicle::signedPathMotionDirection(
-                        v.track, v.path_s, retreat ? -1 : 1);
+                        v.track, v.path_s, retreat ? -1 : 1, v.track.hasMotionLimits() ? 0.0 : 0.10);
                 tp.velocity = recovery_motion ==
                         forklift_planner::multi_vehicle::RecoveryMotion::HOLD
                     ? 0.0
@@ -1967,8 +1967,14 @@ private:
                     forklift_planner::multi_vehicle::RecoveryMotion::RETREAT
                 ? cfg_.deadlock_retreat_speed
                 : rule_engine_->speedForAction(motion_action);
-            const double desired_speed = std::min(target_speed,
-                                                  curvatureSpeed(v));
+            using forklift_planner::multi_vehicle::RecoveryMotion;
+            const bool retreat = recovery_motion == RecoveryMotion::RETREAT;
+            const double stop_s = retreat || recovery_motion == RecoveryMotion::FORWARD
+                ? motion_override.target_s : -1.0;
+            const double desired_speed = v.track.hasMotionLimits()
+                ? v.track.speedLimit(v.path_s, v.current_speed, dt, cfg_.max_decel,
+                                     target_speed, retreat, stop_s)
+                : std::min(target_speed, curvatureSpeed(v));
             next_speed[i] = limitedSpeed(v.current_speed, desired_speed, dt);
             if (recovery_motion ==
                 forklift_planner::multi_vehicle::RecoveryMotion::RETREAT) {
@@ -3744,6 +3750,9 @@ private:
     // 曲率限速(规划侧运动学):弯道允许速度 v≤√(a_lat/κ)。用 path_s 附近三点位置估 κ(Menger,
     // 对动捕/cusp 比航向差稳);限到 [creep, +∞)避免曲率尖点把车停死。返回该车此刻的速度上限。
     double curvatureSpeed(const VehicleAgent& v) const {
+        if (v.track.hasMotionLimits())
+            return v.track.speedLimit(v.path_s, v.current_speed, 1.0 / pp_.update_rate,
+                                      cfg_.max_decel, cfg_.max_speed);
         if (cfg_.lat_accel_max <= 0.0 || v.track.empty()) return 1e9;  // 关闭
         const double L = v.track.length(), ds = 0.05;
         const double s = std::min(std::max(v.path_s, 0.0), L);

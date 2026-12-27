@@ -189,7 +189,12 @@ A1Coordinator::ArrivalSummary A1Coordinator::predictA1Arrivals(
         for (int step = 1; step <= max_steps; ++step) {
             const double desired = kinematics.desired_speed
                 ? kinematics.desired_speed(preview) : 0.0;
-            if (!std::isfinite(desired) || desired <= 1e-9) return -1.0;
+            if (!std::isfinite(desired)) return -1.0;
+            if (desired <= 1e-9) {
+                if (!preview.track.hasMotionLimits() || preview.current_speed <= 1e-9) return -1.0;
+                preview.current_speed = 0.0;
+                continue;
+            }
             preview.current_speed = kinematics.limited_speed
                 ? kinematics.limited_speed(preview.current_speed, desired, dt)
                 : desired;

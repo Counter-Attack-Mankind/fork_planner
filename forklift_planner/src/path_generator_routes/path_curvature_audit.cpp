@@ -168,6 +168,38 @@ struct RouteAudit {
   bool max_anomaly_near_a1 = false;
 };
 
+bool auditMotion(const RouteAudit& route, const MapParam& mp, const MultiVehicleConfig& cfg,
+                 double dt, std::ostream& out) {
+  forklift_planner::multi_vehicle::PathTrack track;
+  track.set(route.path);
+  track.setMotionLimits(mp, cfg.lat_accel_max);
+  double speed = 0, s = 0, rate = 0, angle = 0, accel = 0, brake = 0;
+  int ticks = 0, stops = 0, cusps = 0;
+  for (size_t i = 1; i < route.path.size(); ++i)
+    if (route.path[i].type != route.path[i - 1].type) ++cusps;
+  bool valid = true;
+  while (s < track.length() - 1e-9 && ++ticks < 10000) {
+    const double cap = track.speedLimit(s, speed, dt, cfg.max_decel, cfg.nominal_speed);
+    const double next = std::clamp(cap, speed - cfg.max_decel * dt, speed + cfg.max_accel * dt);
+    const double end = s + dt * next;
+    if (next < 1e-9) ++stops;
+    if (speed > 1e-9 && next > 1e-9 && track.typeAtS(s) != track.typeAtS(end)) valid = false;
+    rate = std::max(rate, std::abs(track.steeringAt(end) - track.steeringAt(s)) / dt);
+    angle = std::max(angle, std::abs(track.steeringAt(end)));
+    accel = std::max(accel, (next - speed) / dt);
+    brake = std::max(brake, (speed - next) / dt);
+    s = end;
+    speed = next;
+  }
+  brake = std::max(brake, speed / dt);
+  valid = valid && std::abs(track.length() - s) < 1e-8 && stops == cusps &&
+          angle <= mp.max_steer_angle + 1e-8 && rate <= mp.max_steer_rate + 1e-8 &&
+          accel <= cfg.max_accel + 1e-8 && brake <= cfg.max_decel + 1e-8;
+  out << route.direction << ',' << route.slot << ',' << ticks << ',' << cusps << ',' << stops
+      << ',' << angle << ',' << rate << ',' << accel << ',' << brake << ',' << valid << '\n';
+  return valid;
+}
+
 double threePointCurvature(const RoughWp& first, const RoughWp& middle,
                            const RoughWp& last, bool* valid) {
   const double ab = std::hypot(middle.x - first.x, middle.y - first.y);
@@ -660,6 +692,13 @@ int main(int argc, char** argv) {
     ros::console::notifyLoggerLevelsChanged();
 
     if (routes.empty()) throw std::runtime_error("no legal A1 routes found");
+    std::ofstream motion(output_dir + "/a1_motion.csv");
+    if (!motion) throw std::runtime_error("cannot write a1_motion.csv");
+    motion << "direction,slot,ticks,cusps,stops,max_steer,max_rate,max_accel,max_decel,pass\n";
+    for (const auto& route : routes) {
+      if (!auditMotion(route, map_param, config, 1.0 / planner_param.update_rate, motion))
+        ++rejected[route.direction + "_MOTION"];
+    }
     const std::string yaml_path = output_dir + "/a1_path_curvature_audit.yaml";
     const std::string b_csv = output_dir + "/b_to_a1_curvature_samples.csv";
     const std::string a_csv = output_dir + "/a1_to_b_curvature_samples.csv";

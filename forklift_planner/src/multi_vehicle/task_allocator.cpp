@@ -1249,6 +1249,7 @@ bool TaskAllocator::getPickupLegTrack(int slot, PathTrack& out) const {
         b_to_a1_leg_cache_.at(static_cast<size_t>(slot));
     if (!leg.ready || !leg.valid || leg.path.empty()) return false;
     out.set(leg.path);
+    if (!cfg_.real_mode) out.setMotionLimits(mp_, cfg_.lat_accel_max);
     return true;
 }
 
@@ -1323,6 +1324,7 @@ bool TaskAllocator::assignPickupLeg(VehicleAgent& vehicle, bool emit_log) {
     }
 
     vehicle.track.set(leg.path);
+    if (!cfg_.real_mode) vehicle.track.setMotionLimits(mp_, cfg_.lat_accel_max);
     ++vehicle.path_gen;
     vehicle.path_s = 0.0;
     vehicle.slot_departure_clear_s =
@@ -1362,6 +1364,7 @@ bool TaskAllocator::tryPrepareFromA1(VehicleAgent& vehicle, int target,
     rememberTask(vehicle, target);
     vehicle.pending_dropoff_slot = target;
     vehicle.pending_dropoff_track.set(leg.path);
+    if (!cfg_.real_mode) vehicle.pending_dropoff_track.setMotionLimits(mp_, cfg_.lat_accel_max);
     vehicle.pending_dropoff_valid = true;
 
     // The privileged departure prefix ends only after the complete vehicle
