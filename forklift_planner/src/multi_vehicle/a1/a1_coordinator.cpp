@@ -1706,8 +1706,10 @@ void A1Coordinator::refreshIntrusionCorrections(
         correction.target_s = target_s;
         const bool target_clear =
             waiterPoseClearsFrozenClosure(commitment, target_s);
-        const bool at_target = waiter->path_s <=
-            target_s + kTargetTolerance;
+        // The simulated speed profile brakes to the exact target. Entering
+        // HOLD a few millimetres early truncates its final braking sample.
+        const bool simulated = !cfg_.real_mode && waiter->track.hasMotionLimits();
+        const bool at_target = waiter->path_s <= target_s + (simulated ? 1e-9 : kTargetTolerance);
         const bool actual_clear = waiterPoseClearsFrozenClosure(
             commitment, waiter->path_s);
         if (at_target && actual_clear) {

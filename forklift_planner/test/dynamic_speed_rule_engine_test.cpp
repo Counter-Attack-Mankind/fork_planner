@@ -821,6 +821,24 @@ int main() {
         return fail("B0-B9 intrusion did not retreat to path s=0");
     }
 
+    auto braking_pair = intrusion_pair;
+    auto& braking = braking_pair[1];
+    braking.track.setMotionLimits(map_param, config.lat_accel_max);
+    braking.path_s = 0.00187749;
+    braking.current_speed = 0.0487749;
+    intrusion_engine.refreshA1IntrusionCorrections(braking_pair, 0.1);
+    const auto last_move = intrusion_engine.motionOverrideFor(braking.id);
+    if (last_move.motion != RecoveryMotion::RETREAT)
+        return fail("intrusion HOLD skipped the final braking sample");
+    const double speed = braking.track.speedLimit(braking.path_s, braking.current_speed, 0.1,
+                                                  0.30, 0.10, true, last_move.target_s);
+    if (std::abs(speed - 0.0187749) > 1e-8) return fail("incorrect final retreat speed");
+    braking.path_s = 0.0;
+    braking.current_speed = speed;
+    intrusion_engine.refreshA1IntrusionCorrections(braking_pair, 0.1);
+    if (intrusion_engine.motionOverrideFor(braking.id).motion != RecoveryMotion::HOLD)
+        return fail("retreat continued past the target");
+
     VehicleAgent sweep_blocker = laneVehicle(12, 0.10, 0.0);
     sweep_blocker.mode = VehicleMode::DWELL;
     sweep_blocker.track.set(
