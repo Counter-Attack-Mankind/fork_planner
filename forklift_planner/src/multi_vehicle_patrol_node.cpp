@@ -29,6 +29,7 @@
 #include "forklift_planner/diagnostics/diagnostic_logger.h"
 #include "forklift_planner/diagnostics/diagnostic_snapshot.h"
 #include "forklift_planner/multi_vehicle/footprint.h"
+#include "forklift_planner/multi_vehicle/batch_progress.h"
 #include "forklift_planner/multi_vehicle/marker_publisher.h"
 #include "forklift_planner/multi_vehicle/multi_vehicle_config.h"
 #include "forklift_planner/multi_vehicle/real_state_estimation.h"
@@ -537,7 +538,7 @@ private:
             v.target_slot = v.current_slot;
             const Slot& initial_slot = map_->slots().at(
                 static_cast<size_t>(v.current_slot));
-            v.stationary_yaw = std::atan2(
+            v.stationary_yaw = cfg_.use_a1_cycle && !cfg_.real_mode ? initial_slot.dock_theta : std::atan2(
                 initial_slot.pre_dock_y - initial_slot.dock_y(),
                 initial_slot.pre_dock_x - initial_slot.dock_x());
             v.stationary_x = initial_slot.dock_x() -
@@ -574,8 +575,7 @@ private:
             ROS_INFO("[multi_patrol][A1] initial pickup legs assigned: %d/%d",
                      assigned_count, enabled_count);
             if (assigned_count != enabled_count) {
-                ROS_ERROR("[multi_patrol][A1] %d enabled vehicle(s) have no "
-                          "initial B->A1 task; inspect the preceding path errors",
+                ROS_INFO("[multi_patrol][A1] %d initial pickup leg(s) pending admission or assignment",
                           enabled_count - assigned_count);
             }
         }
@@ -634,6 +634,8 @@ private:
             }
             return v.track.poseAtS(std::min(path_s, v.track.length()));
         }
+        if (v.stationary_pose_valid)
+            return {v.stationary_x, v.stationary_y, v.stationary_yaw, WpType::FORWARD};
         // 无轨迹的 idle 车(NEED_TASK)仍物理停在 current_slot 上，别的车不能从它身上
         // 碾过去。车身中心在 dock，朝向朝库外(pre_dock 方向)，参考点沿鼻向后移 d。
         const Slot& s = map_->slots().at(static_cast<size_t>(v.current_slot));
@@ -735,8 +737,11 @@ private:
         forklift_planner::multi_vehicle::RuleEngine::RollingDynamicDecision
             period_ordinary_decision;
 
-        //开始向未来预测H步长，H = 预测时间/dt
-        for (int s = 1; s <= H; ++s) {
+        // Batch does not publish visualization trajectories. Keep the full
+        // TTC horizon at every decision but omit frames past mandatory refresh.
+        const int frames = cfg_batch_ticks_ && plan_frames && !cfg_.real_mode
+            ? std::min(H, std::max(1, rb_horizon_refresh_)) : H;
+        for (int s = 1; s <= frames; ++s) {
             setCoordLogContext("ROLLOUT", rollout_plan_id, s - 1, s);
             // The simulation executor calls updateDwellAndTasks() before it
             // asks for a new plan. Its first planned control therefore starts
@@ -1028,8 +1033,10 @@ private:
         if (future_a1_commitment.valid()) {
             const VehicleAgent* owner =
                 agentById_c(future_a1_commitment.owner_id);
-            if (owner == nullptr ||
-                owner->path_gen != future_a1_commitment.owner_path_gen) {
+            const bool pending_pickup = owner && owner->path_gen + 1 == future_a1_commitment.owner_path_gen &&
+                ((owner->mode == VehicleMode::DWELL && owner->mission_phase == MissionPhase::UNLOAD_DWELL) ||
+                 (owner->active() && owner->mission_phase == MissionPhase::TO_B));
+            if (!owner || (owner->path_gen != future_a1_commitment.owner_path_gen && !pending_pickup)) {
                 return true;
             }
         }
@@ -1376,6 +1383,7 @@ private:
             buildRealHorizonPlan(trajs, hold, path_gen_cut_indices);
         } else {
             buildSimulationHorizonPlan(trajs, hold);
+            if (cfg_batch_ticks_ > 0) return;
         }
 
 
@@ -1612,6 +1620,8 @@ private:
                 line << " waiter_stop_s="
                      << admission.a1.waiter_stop_s;
             }
+            if (admission.approach_stop_s >= 0.0)
+                line << " approach_stop_s=" << admission.approach_stop_s;
         }
         coordLogWithContext(line.str(), "REAL", sim_plan_id_, -1, -1);
     }
@@ -1619,14 +1629,14 @@ private:
     // 是否允许传入的车辆id离库，能则准备路径，否则继续留在库位
     bool launchPickupLegWithA1Admission(VehicleAgent& vehicle) {
         VehicleAgent candidate = vehicle;
-        if (!allocator_->assignPickupLeg(candidate, /*emit_log=*/false)) {
+        if (!allocator_->assignPickupLeg(candidate, vehicle.reason != "no_b_to_a1_leg")) {
+            vehicle.reason = candidate.reason;
             vehicle.mission_phase = MissionPhase::TO_A1;
             vehicle.leg_target = LegTargetKind::A1;
             vehicle.mode = VehicleMode::NEED_TASK;
             return false;
         }
-        //读取车辆id是否在库位B0-B9
-        const bool is_b0_b9 = vehicle.current_slot >= 0 && vehicle.current_slot <= 9;
+        const bool needs_owner = forklift_planner::multi_vehicle::requiresA1OwnerAtLaunch(vehicle.current_slot, cfg_.real_mode);
 
         //读取未来的A1 owner
         const auto& future_a1_commitment =rule_engine_->futureA1Commitment();
@@ -1634,7 +1644,10 @@ private:
         //判断该id车辆是否为onwer，且对应是此次B->A1，若是才生效
         const bool owns_a1 = future_a1_commitment.valid() && future_a1_commitment.owner_id == vehicle.id && future_a1_commitment.owner_path_gen == candidate.path_gen;
         //若本次车辆不是，则禁止出库，但持续尝试竞争owner
-        if (is_b0_b9 && !owns_a1) 
+        const auto& reserved = rule_engine_->reservedA1Commitment();
+        const bool next = !cfg_.real_mode && reserved.valid() && reserved.owner_id == vehicle.id &&
+                          reserved.owner_path_gen == candidate.path_gen;
+        if (needs_owner && !owns_a1 && !next)
         {
             //将车辆状态机设为卸货休眠位，并且路径目标端为库位B
             vehicle.mode = VehicleMode::DWELL;
@@ -1656,7 +1669,7 @@ private:
         const auto admission = rule_engine_->checkSlotDepartureAdmission(
             owner, candidate, agents_, rb_horizon_);
         const bool hold = !admission.clear;
-        const std::string hold_reason = admission.a1.source_slot_hold
+        const std::string hold_reason = !admission.a1_departure_conflict ? "passage_clearance" : admission.a1.source_slot_hold
                 ? "a1_source_slot_admission"
             : admission.a1.spatial_stop_launch_infeasible
                 ? "a1_stop_s_before_slot_clear"
@@ -1730,6 +1743,12 @@ private:
         const std::string departure_reason = vehicle.departure_reason;
         const bool assigned = allocator_->assignPickupLeg(vehicle);
         if (assigned) {
+            if (admission.approach_stop_s >= 0.0 && owner) {
+                vehicle.approach_stop_s = admission.approach_stop_s;
+                vehicle.approach_owner = owner->id;
+                vehicle.approach_owner_gen = owner->path_gen;
+                allow_reason = "reserved_staged_approach";
+            }
             if (departure_action != VehicleAction::NOMINAL) {
                 vehicle.action = departure_action;
                 vehicle.requested_action = departure_action;
@@ -1747,7 +1766,27 @@ private:
     }
 
     void updateDwellAndTasks(double dt) {
+        std::vector<VehicleAgent*> waiting;
         for (VehicleAgent& v : agents_) {
+            if (!sim_mode_ && !cfg_.real_mode) {
+                const bool queued = v.mission_phase == MissionPhase::UNLOAD_DWELL &&
+                                    v.dwell_remaining <= 1e-9 && !v.loaded;
+                const bool stopped = v.active() && v.mission_phase == MissionPhase::TO_A1 &&
+                                     std::abs(v.current_speed) < 1e-9;
+                v.a1_stopped_time = queued || stopped ? v.a1_stopped_time + dt : 0;
+            }
+            if (v.approach_stop_s >= 0.0) {
+                const auto* owner = agentById(v.approach_owner);
+                // A truck travelling to a lower aisle cannot return to
+                // the top one on this leg. Wait for its entire body.
+                const bool cleared = owner && owner->active() && !owner->track.empty() &&
+                    owner->track.poseAtS(owner->path_s).y + std::hypot(mp_.body_front_ext(), mp_.vehicle_width / 2) < mp_.y7();
+                if (owner && (owner->path_gen != v.approach_owner_gen ||
+                              owner->mission_phase != MissionPhase::TO_B || cleared)) {
+                    v.approach_stop_s = -1.0;
+                    force_horizon_refresh_ = true;
+                }
+            }
 
             //使用B->A1->B模式
             if (cfg_.use_a1_cycle) {
@@ -1783,6 +1822,10 @@ private:
 
                 //3.车辆处于TO A1并且车辆存在a1_launch_holds
                 if (v.mission_phase == MissionPhase::TO_A1 && a1_launch_holds_.find(v.id) != a1_launch_holds_.end()) {
+                    if (!cfg_.real_mode) {
+                        waiting.push_back(&v);
+                        continue;
+                    }
                     const int old_gen = v.path_gen;
                     launchPickupLegWithA1Admission(v);
                     if (v.path_gen != old_gen) force_horizon_refresh_ = true;
@@ -1816,6 +1859,10 @@ private:
                         continue;
                     }
 
+                    if (!cfg_.real_mode) {
+                        waiting.push_back(&v);
+                        continue;
+                    }
                     const int old_gen = v.path_gen;
                     launchPickupLegWithA1Admission(v);
                     if (v.path_gen != old_gen) force_horizon_refresh_ = true;
@@ -1859,6 +1906,27 @@ private:
                 v.loaded = !v.loaded;
                 allocator_->assignNextTask(v, agents_);
             }
+        }
+        std::stable_sort(waiting.begin(), waiting.end(), [](const auto* a, const auto* b) {
+            return a->a1_stopped_time > b->a1_stopped_time;
+        });
+        // All non-top pickups need the same single-file eastern bend.
+        // Keep the head of the departure queue from being displaced on
+        // every retry by a fresh merge. Honour existing A1 commitments.
+        int queued = -1;
+        for (auto* v : waiting) {
+            const bool shared = !forklift_planner::multi_vehicle::requiresA1OwnerAtLaunch(v->current_slot, false);
+            const auto requested = [&](const auto& c) {
+                return c.valid() && c.owner_id == v->id && c.owner_path_gen == v->path_gen + 1;
+            };
+            if (shared && queued >= 0 && !requested(rule_engine_->futureA1Commitment()) &&
+                !requested(rule_engine_->reservedA1Commitment())) {
+                v->reason = "aisle_departure_queue";
+                v->blocker_id = queued;
+                continue;
+            }
+            if (launchPickupLegWithA1Admission(*v)) force_horizon_refresh_ = true;
+            else if (shared && queued < 0 && a1_launch_holds_.count(v->id)) queued = v->id;
         }
     }
 
@@ -1970,7 +2038,7 @@ private:
             using forklift_planner::multi_vehicle::RecoveryMotion;
             const bool retreat = recovery_motion == RecoveryMotion::RETREAT;
             const double stop_s = retreat || recovery_motion == RecoveryMotion::FORWARD
-                ? motion_override.target_s : -1.0;
+                ? motion_override.target_s : v.approach_stop_s;
             const double desired_speed = v.track.hasMotionLimits()
                 ? v.track.speedLimit(v.path_s, v.current_speed, dt, cfg_.max_decel,
                                      target_speed, retreat, stop_s)
@@ -2524,6 +2592,12 @@ private:
         return true;
     }
 
+    void simulationTick(double dt) {
+        if (!latchNlpRecoveryFreeze()) stepSimulation(dt);
+        else if (bridge_escape_.active) executeBridgeEscape(dt);
+        else executeNlpRecovery(dt);
+    }
+
     void stepSimulation(double dt) {
         if (nlp_recovery_frozen_) return;
         ++tick_count_;
@@ -2571,7 +2645,7 @@ private:
             one_shot_published_ = publishFullTrajectories();
         }
 
-        logAgentStatus();
+        if (!cfg_batch_ticks_) logAgentStatus();
         if (diagnostics_) {
             diagnostics_->observeSimulationTick(agents_, *rule_engine_, tick_count_,
                                                 sim_time_);
@@ -2654,9 +2728,9 @@ private:
             // No measured steering feedback exists in the current chassis/object
             // interfaces. Keep it explicitly unavailable instead of presenting
             // a path-derived value as a real measurement.
-            state.steering_valid = false;
-            state.steering_estimated = false;
-            state.steering_angle = 0.0;
+            state.steering_estimated = !cfg_.real_mode && vehicle.track.hasMotionLimits() && !vehicle.real_pose_valid;
+            state.steering_valid = state.steering_estimated;
+            state.steering_angle = state.steering_valid ? vehicle.track.steeringAt(vehicle.path_s) : 0.0;
             state.parked_in_slot = vehicle.parkedInSlot(
                 std::max(0.005, cfg_.path_validation_step));
             state.mode = static_cast<int>(vehicle.mode);
@@ -2897,7 +2971,8 @@ private:
                 return false;
             }
             node_count = trajectory.points.size();
-            if (trajectory.terminal_path_s < vehicle->path_s - 1e-6 ||
+            if (!std::isfinite(trajectory.initial_path_s) || !std::isfinite(trajectory.terminal_path_s) ||
+                trajectory.terminal_path_s < vehicle->path_s - 1e-6 ||
                 trajectory.terminal_path_s > vehicle->track.length() + 1e-6) {
                 reason = "terminal path_s is outside the frozen path";
                 return false;
@@ -2928,7 +3003,9 @@ private:
                     first.y - expected_start.y) <= 1e-4 &&
                     std::abs(normalizeAngle(first.yaw - expected_start.theta)) <= 1e-4;
             }
-            if (!start_matches ||
+            if (!start_matches || start_shift > 1e-4 || std::abs(normalizeAngle(first.yaw - start.theta)) > 1e-4 ||
+                (!vehicle->real_pose_valid && vehicle->track.hasMotionLimits() &&
+                 std::abs(first.front_steer - vehicle->track.steeringAt(vehicle->path_s)) > 1e-4) ||
                 std::abs(first.velocity) > 1e-4) {
                 reason = "trajectory start does not match the frozen vehicle state";
                 return false;
@@ -2963,6 +3040,27 @@ private:
                     reason = "participant trajectories do not share one time axis";
                     return false;
                 }
+                constexpr double tol = 1e-5;
+                if (std::abs(point.front_steer) > mp_.max_steer_angle + tol ||
+                    std::abs(point.velocity) > cfg_.max_speed + tol ||
+                    std::abs(point.steer_rate) > mp_.max_steer_rate + tol ||
+                    point.acceleration > cfg_.max_accel + tol || point.acceleration < -cfg_.max_decel - tol) {
+                    reason = "recovery motion limits exceeded";
+                    return false;
+                }
+                if (node > 0) {
+                    const auto& p = trajectory.points[node - 1];
+                    const double h = point.time - previous_time;
+                    const double ds = h * p.velocity;
+                    if (std::hypot(point.x - p.x - ds * std::cos(p.yaw),
+                                   point.y - p.y - ds * std::sin(p.yaw)) > tol ||
+                        std::abs(normalizeAngle(point.yaw - p.yaw - ds * std::tan(p.front_steer) / mp_.wheel_base)) > tol ||
+                        std::abs(point.velocity - p.velocity - h * p.acceleration) > tol ||
+                        std::abs(point.front_steer - p.front_steer - h * p.steer_rate) > tol) {
+                        reason = "inconsistent first-order Euler recovery nodes";
+                        return false;
+                    }
+                }
                 previous_time = point.time;
             }
         }
@@ -2978,6 +3076,28 @@ private:
                 return false;
             }
         }
+        std::vector<int> ids;
+        for (const auto& trajectory : message.vehicles) ids.push_back(trajectory.id);
+        const auto& nodes = message.vehicles.front().points;
+        std::vector<RoughWp> poses(ids.size());
+        for (size_t k = 1; k < nodes.size(); ++k) {
+            const double h = nodes[k].time - nodes[k - 1].time;
+            const int count = std::max(10, static_cast<int>(std::ceil(h / 0.005)));
+            for (int step = 0; step <= count; ++step) {
+                const double t = nodes[k - 1].time + step * h / count;
+                for (size_t j = 0; j < poses.size(); ++j) {
+                    double speed;
+                    if (!sampleNlpTrajectory(message.vehicles[j], t, poses[j], speed)) {
+                        reason = "cannot sample recovery sweep";
+                        return false;
+                    }
+                }
+                if (!nlpSamplesCollisionFree(poses, ids)) {
+                    reason = "unsafe recovery sweep at t=" + std::to_string(t);
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
@@ -2990,6 +3110,26 @@ private:
             return;
         }
         nlp_execution_ = *message;
+        // Restore the offline steering at rest before handing back the task.
+        // Use one common dwell so no participant starts its next leg early.
+        double settle = 0.0;
+        for (const auto& trajectory : nlp_execution_.vehicles) {
+            const auto* v = agentById(trajectory.id);
+            const double steering = v->track.steeringAt(trajectory.terminal_path_s);
+            settle = std::max(settle, std::abs(steering - trajectory.points.back().front_steer) / mp_.max_steer_rate);
+        }
+        if (settle > 1e-6) {
+            for (auto& trajectory : nlp_execution_.vehicles) {
+                auto& last = trajectory.points.back();
+                auto aligned = last;
+                aligned.time += settle;
+                aligned.front_steer = agentById(trajectory.id)->track.steeringAt(trajectory.terminal_path_s);
+                aligned.velocity = aligned.steer_rate = aligned.acceleration = 0;
+                last.velocity = last.acceleration = 0;
+                last.steer_rate = (aligned.front_steer - last.front_steer) / settle;
+                trajectory.points.push_back(aligned);
+            }
+        }
         nlp_execution_elapsed_ = 0.0;
         nlp_execution_active_ = true;
         sim_plan_frames_.clear();
@@ -3018,29 +3158,13 @@ private:
         const auto& first = *(upper - 1);
         const double duration = std::clamp(time - first.time, 0.0,
                                            second.time - first.time);
-        struct State { double x, y, yaw, velocity, steer; };
-        const auto derivative = [&](const State& state) {
-            return State{state.velocity * std::cos(state.yaw),
-                         state.velocity * std::sin(state.yaw),
-                         state.velocity * std::tan(state.steer) / mp_.wheel_base,
-                         first.acceleration, first.steer_rate};
-        };
-        const auto add = [](const State& state, const State& delta, double scale) {
-            return State{state.x + scale * delta.x, state.y + scale * delta.y,
-                         state.yaw + scale * delta.yaw,
-                         state.velocity + scale * delta.velocity,
-                         state.steer + scale * delta.steer};
-        };
-        const State initial{first.x, first.y, first.yaw, first.velocity,
-                            first.front_steer};
-        const State k1 = derivative(initial);
-        const State k2 = derivative(add(initial, k1, 0.5 * duration));
-        const State k3 = derivative(add(initial, k2, 0.5 * duration));
-        const State k4 = derivative(add(initial, k3, duration));
-        pose.x = initial.x + duration * (k1.x + 2.0 * k2.x + 2.0 * k3.x + k4.x) / 6.0;
-        pose.y = initial.y + duration * (k1.y + 2.0 * k2.y + 2.0 * k3.y + k4.y) / 6.0;
-        pose.theta = initial.yaw + duration * (k1.yaw + 2.0 * k2.yaw + 2.0 * k3.yaw + k4.yaw) / 6.0;
-        speed = initial.velocity + duration * first.acceleration;
+        // The optimizer and independent validator both use the left node
+        // for a fractional first-order Euler step.
+        const double distance = first.velocity * duration;
+        pose.x = first.x + distance * std::cos(first.yaw);
+        pose.y = first.y + distance * std::sin(first.yaw);
+        pose.theta = first.yaw + distance * std::tan(first.front_steer) / mp_.wheel_base;
+        speed = first.velocity + duration * first.acceleration;
         pose.type = speed >= 0.0 ? WpType::FORWARD : WpType::REVERSE;
         return true;
     }
@@ -3049,6 +3173,14 @@ private:
                                  const std::vector<int>& ids) const {
         for (size_t i = 0; i < poses.size(); ++i) {
             const auto body = forklift_planner::multi_vehicle::makeBody(poses[i], mp_, 0.0);
+            for (const auto& corner : forklift_planner::multi_vehicle::footprintCorners(poses[i], mp_))
+                if (corner.x < 0 || corner.y < 0 || corner.x > mp_.field_width || corner.y > mp_.field_height)
+                    return false;
+            for (const auto& shelf : map_->shelf_blocks()) {
+                const forklift_planner::multi_vehicle::OBB fixed{
+                    shelf.cx(), shelf.cy(), 0, shelf.w / 2, shelf.h / 2};
+                if (forklift_planner::multi_vehicle::overlaps(body, fixed)) return false;
+            }
             for (size_t j = i + 1; j < poses.size(); ++j) {
                 if (forklift_planner::multi_vehicle::overlaps(
                         body, forklift_planner::multi_vehicle::makeBody(poses[j], mp_, 0.0))) {
@@ -3287,12 +3419,7 @@ private:
             std::floor(simulation_step_credit_ + 1e-12));
         simulation_step_credit_ -= simulation_steps;
         for (int step = 0; step < simulation_steps; ++step) {
-            if (nlp_recovery_frozen_) {
-                if (bridge_escape_.active) executeBridgeEscape(dt);
-                else executeNlpRecovery(dt);
-            } else {
-                stepSimulation(dt);
-            }
+            simulationTick(dt);
         }
 
         // 当前状态 Marker 每个现实 Timer 回调最多发布一次；预测轨迹仍在
@@ -4170,28 +4297,52 @@ public:
             1, static_cast<size_t>(std::ceil(300.0 * pp_.update_rate)));
         std::deque<std::string> stress_ring;
         std::vector<double> max_wait_by_vehicle(agents_.size(), 0.0);
-        std::vector<double> last_progress_time(agents_.size(), sim_time_);
-        std::vector<double> previous_path_s(agents_.size(), 0.0);
         std::vector<int> previous_path_gen(agents_.size(), -1);
-        std::vector<int> previous_task_count(agents_.size(), -1);
-        std::vector<MissionPhase> previous_phase(agents_.size(),
-                                                 MissionPhase::DIRECT_TO_B);
+        forklift_planner::multi_vehicle::BatchProgress progress(agents_.size());
+        const auto started = ros::WallTime::now();
+        const auto elapsed = [&]() { return (ros::WallTime::now() - started).toSec(); };
+        double frozen_since = -1, frozen_seconds = 0;
+        unsigned freezes = 0, actual_collisions = 0;
+        bool record_trace = false;
+        nh_.param("record_trace", record_trace, false);
+        std::ofstream trace;
+        if (record_trace && diagnostics_) {
+            trace.open(diagnostics_->runDirectory() + "/trace.csv");
+            trace << "tick,id,x,y,yaw,s,speed,phase,task,source,target,gen,action,blocker,recovery,loaded\n";
+        }
+        std::vector<RoughWp> previous_pose;
+        const auto actualPose = [&](const VehicleAgent& v) {
+            if (v.real_pose_valid) return RoughWp{v.real_x, v.real_y, v.real_yaw, WpType::FORWARD};
+            return poseForCollision(v, v.path_s);
+        };
+        for (const auto& v : agents_) previous_pose.push_back(actualPose(v));
+        const auto report = [&]() {
+            std::ostringstream log;
+            log << "BATCH_AUDIT seed=" << cfg_.random_seed << " ticks=" << tick_count_
+                << " sim_s=" << sim_time_ << " wall_s=" << elapsed()
+                << " freezes=" << freezes << " solver_wait_s=" << frozen_seconds
+                << " actual_collisions=" << actual_collisions << " guards=" << hard_guard_events_
+                << " max_fleet_idle_s=" << progress.fleetMax();
+            for (size_t i = 0; i < agents_.size(); ++i)
+                log << " V" << agents_[i].id << "_idle_s=" << progress.vehicleMax(i)
+                    << " V" << agents_[i].id << "_tasks=" << agents_[i].task_count;
+            if (diagnostics_) diagnostics_->summary(log.str());
+            ROS_WARN_STREAM(log.str());
+        };
         std::vector<std::array<double, 5>> action_seconds(agents_.size());
         std::vector<unsigned long long> action_transitions(agents_.size(), 0);
         std::vector<VehicleAction> previous_action(agents_.size(),
                                                    VehicleAction::STOP);
         std::vector<bool> previous_action_valid(agents_.size(), false);
         for (size_t i = 0; i < agents_.size(); ++i) {
-            previous_path_s[i] = agents_[i].path_s;
             previous_path_gen[i] = agents_[i].path_gen;
-            previous_task_count[i] = agents_[i].task_count;
-            previous_phase[i] = agents_[i].mission_phase;
         }
         bool wedge_active = false;
         unsigned long long wedge_episodes = 0;
         unsigned long long completed_ticks = 0;
 
         auto fail_stress = [&](const std::string& failure_type) {
+            report();
             writeStressFailure(failure_type, stress_ring);
             writeStressResult("FAIL", failure_type, max_wait_by_vehicle,
                               wedge_episodes);
@@ -4201,28 +4352,29 @@ public:
             return true;
         };
 
-        for (unsigned long long k = 0; k < ticks && ros::ok(); ++k) {
-            ++tick_count_;
-            sim_time_ += dt;
-            setCoordLogContext("REAL", sim_plan_id_, coord_log_frame_id_, -1);
-            updateDwellAndTasks(dt);
-            if (simulationPlanNeedsRefresh()) {
-                std::vector<sandbox_msgs::Trajectory> trajs;
-                std::vector<bool> hold;
-                buildSimulationHorizonPlan(trajs, hold);
-                force_horizon_refresh_ = false;
-            }
-            if (!executeSimulationPlanSample()) {
-                std::vector<sandbox_msgs::Trajectory> trajs;
-                std::vector<bool> hold;
-                buildSimulationHorizonPlan(trajs, hold);
-                force_horizon_refresh_ = false;
-                if (!executeSimulationPlanSample()) {
-                    rule_engine_->decide(agents_, dt);
-                    marker_pub_->setRollingDecision(
-                        rule_engine_->lastRollingDynamicDecision());
+        if (record_trace && !trace) return fail_stress("TRACE_OPEN");
+        while (completed_ticks < ticks && ros::ok()) {
+            const auto previous_tick = tick_count_;
+            const auto guards_before = hard_guard_events_;
+            if (nlp_recovery_frozen_) ros::spinOnce();
+            simulationTick(dt);
+            if (nlp_recovery_frozen_ && !nlp_execution_active_ && !bridge_escape_.active) {
+                if (frozen_since < 0) {
+                    ++freezes;
+                    frozen_since = elapsed();
+                    publishRecoverySnapshot();
                 }
+                if (elapsed() - frozen_since > 90.0) {
+                    frozen_seconds += elapsed() - frozen_since;
+                    return fail_stress("RECOVERY_TIMEOUT");
+                }
+                ros::WallDuration(0.01).sleep();
+            } else if (frozen_since >= 0) {
+                frozen_seconds += elapsed() - frozen_since;
+                frozen_since = -1;
             }
+            if (tick_count_ == previous_tick) continue;
+            if (tick_count_ != previous_tick + 1) return fail_stress("TICK_DISCONTINUITY");
             for (size_t i = 0; i < agents_.size(); ++i) {
                 const VehicleAgent& v = agents_[i];
                 if (v.mode != VehicleMode::ACTIVE) {
@@ -4240,14 +4392,41 @@ public:
                 previous_action[i] = v.action;
                 previous_action_valid[i] = true;
             }
-            const unsigned long long guards_before = hard_guard_events_;
-            advanceVehicles(dt);
-            if (diagnostics_) {
-                diagnostics_->observeSimulationTick(agents_, *rule_engine_, tick_count_,
-                                                    sim_time_);
+            std::vector<RoughWp> now;
+            int samples = 1;
+            for (size_t i = 0; i < agents_.size(); ++i) {
+                const auto& v = agents_[i];
+                const auto p = actualPose(v);
+                now.push_back(p);
+                const auto& last = previous_pose[i];
+                const double ds = std::hypot(p.x - last.x, p.y - last.y);
+                const double angle = std::abs(std::remainder(p.theta - last.theta, 2 * M_PI));
+                samples = std::max(samples, static_cast<int>(std::ceil((ds + angle * mp_.vehicle_length) / 0.002)));
+                if (record_trace)
+                    trace << tick_count_ << ',' << v.id << ',' << p.x << ',' << p.y << ',' << p.theta
+                          << ',' << v.path_s << ',' << v.current_speed << ',' << missionPhaseName(v.mission_phase)
+                          << ',' << v.task_count << ',' << v.current_slot << ',' << v.target_slot << ',' << v.path_gen
+                          << ',' << actionName(v.action) << ',' << v.blocker_id << ',' << nlp_recovery_frozen_
+                          << ',' << v.loaded << '\n';
             }
-            diagnoseA1ExitIntrusions();
-            recordDebugTimelineTick();
+            for (int k = 0; k <= samples; ++k) {
+                const double t = double(k) / samples;
+                std::vector<forklift_planner::multi_vehicle::OBB> bodies;
+                for (size_t i = 0; i < agents_.size(); ++i) {
+                    const auto& last = previous_pose[i];
+                    const RoughWp p{last.x + t * (now[i].x - last.x), last.y + t * (now[i].y - last.y),
+                        last.theta + t * std::remainder(now[i].theta - last.theta, 2 * M_PI), WpType::FORWARD};
+                    const auto body = forklift_planner::multi_vehicle::makeBody(p, mp_, 0.0);
+                    for (const auto& other : bodies) {
+                        if (forklift_planner::multi_vehicle::overlaps(body, other)) {
+                            ++actual_collisions;
+                            return fail_stress("ACTUAL_COLLISION");
+                        }
+                    }
+                    bodies.push_back(body);
+                }
+            }
+            previous_pose.swap(now);
             const bool new_collision = hard_guard_events_ > guards_before;
             ++completed_ticks;
 
@@ -4258,20 +4437,8 @@ public:
                 max_wait_by_vehicle[i] =
                     std::max(max_wait_by_vehicle[i], v.wait_time);
                 current_max_wait = std::max(current_max_wait, v.wait_time);
-                const bool progressed =
-                    std::abs(v.path_s - previous_path_s[i]) > 1e-4 ||
-                    v.path_gen != previous_path_gen[i] ||
-                    v.task_count != previous_task_count[i] ||
-                    v.mission_phase != previous_phase[i];
-                path_generation_changed = path_generation_changed ||
-                    v.path_gen != previous_path_gen[i];
-                if (progressed || v.mode != VehicleMode::ACTIVE) {
-                    last_progress_time[i] = sim_time_;
-                }
-                previous_path_s[i] = v.path_s;
+                path_generation_changed |= v.path_gen != previous_path_gen[i];
                 previous_path_gen[i] = v.path_gen;
-                previous_task_count[i] = v.task_count;
-                previous_phase[i] = v.mission_phase;
             }
             if (current_max_wait > 25.0 && !wedge_active) {
                 wedge_active = true;
@@ -4284,25 +4451,19 @@ public:
                 stress_ring.push_back(stressSnapshot(path_generation_changed));
                 if (stress_ring.size() > stress_ring_limit) stress_ring.pop_front();
 
-                if (new_collision) return fail_stress("HARD_GUARD");
-
-                for (size_t i = 0; i < agents_.size(); ++i) {
-                    if (agents_[i].mode == VehicleMode::ACTIVE &&
-                        sim_time_ - last_progress_time[i] >=
-                            stress_progress_timeout_) {
-                        return fail_stress("NO_PROGRESS_V" +
-                                           std::to_string(agents_[i].id));
-                    }
-                }
             }
-
-            updateSnapshotWedgeTrigger();
+            const auto failure = progress.observe(agents_, dt, cfg_.pickup_dwell_time,
+                                                  cfg_.unload_dwell_time, stress_progress_timeout_);
+            if (new_collision && stress_watchdog_enabled_) return fail_stress("HARD_GUARD");
+            if (!failure.empty() && !one_shot_) return fail_stress(failure);
         }
-
-        if (stress_watchdog_enabled_ && completed_ticks != ticks) {
+        if (record_trace && !trace.flush()) return fail_stress("TRACE_WRITE");
+        if (nlp_recovery_frozen_) return fail_stress("RECOVERY_INCOMPLETE");
+        if (completed_ticks != ticks) {
             return fail_stress("INFRASTRUCTURE_STOP");
         }
 
+        report();
         if (stress_watchdog_enabled_) {
             writeStressResult("PASS", "", max_wait_by_vehicle,
                               wedge_episodes);

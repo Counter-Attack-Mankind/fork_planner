@@ -187,7 +187,7 @@ std::vector<PredictedKinematicSample> predictTrajectory(
         } else {
             const double target = targetSpeed(target_action, config);
             const double desired = vehicle.track.hasMotionLimits()
-                ? vehicle.track.speedLimit(s, speed, step, config.max_decel, target)
+                ? vehicle.track.speedLimit(s, speed, step, config.max_decel, target, false, vehicle.approach_stop_s)
                 : std::min(target, curvatureSpeedAt(vehicle, config, s));
             if (desired > speed) {
                 speed = std::min(desired, speed + config.max_accel * step);

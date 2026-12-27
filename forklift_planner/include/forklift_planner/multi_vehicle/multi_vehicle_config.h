@@ -45,6 +45,7 @@ struct MultiVehicleConfig {
     // Future A1 owner reservation window. Independent of rolling/prediction
     // horizons and used only when refreshing the FutureA1Commitment. Unit: s.
     double a1_owner_horizon = 45.0;
+    int simulation_a1_bypass_threshold = 3;
     double rolling_horizon = 15.0;          // future planner time
     double rolling_refresh_period = 2.0;        //  refresh period
 
@@ -57,7 +58,7 @@ struct MultiVehicleConfig {
     double dynamic_speed_near_threshold = 5.0;
     // Ordinary NEAR STOP gate time reserve beyond one rolling period and the
     // planned action's braking time. Unit: seconds.
-    double dynamic_stop_time_margin = 0.10;
+    double dynamic_stop_time_margin = -0.50;
 
     double creep_ratio = 0.25;
     double yield_ratio = 0.50;

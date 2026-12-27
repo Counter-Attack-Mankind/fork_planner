@@ -121,6 +121,11 @@ MultiVehicleConfig MultiVehicleConfig::fromROSParam(ros::NodeHandle& nh) {
     nh.param(ns + "rolling_refresh_period", c.rolling_refresh_period,
              c.rolling_refresh_period);
     nh.param(ns + "real_mode", c.real_mode, c.real_mode);
+    if (!c.real_mode) {
+        nh.param(ns + "simulation_a1_owner_horizon", c.a1_owner_horizon, c.a1_owner_horizon);
+        nh.param(ns + "simulation_a1_bypass_threshold", c.simulation_a1_bypass_threshold, 3);
+        c.simulation_a1_bypass_threshold = std::max(1, c.simulation_a1_bypass_threshold);
+    }
     nh.param(ns + "one_shot_traj", c.one_shot_traj, c.one_shot_traj);
     nh.param(ns + "real_pose_timeout", c.real_pose_timeout, c.real_pose_timeout);
     nh.param(ns + "real_arrive_tol", c.real_arrive_tol, c.real_arrive_tol);
@@ -228,7 +233,7 @@ MultiVehicleConfig MultiVehicleConfig::fromROSParam(ros::NodeHandle& nh) {
     c.dynamic_speed_far_threshold =
         std::max(c.dynamic_speed_near_threshold,
                  c.dynamic_speed_far_threshold);
-    c.dynamic_stop_time_margin = std::max(0.0, c.dynamic_stop_time_margin);
+    c.dynamic_stop_time_margin = std::max(-0.50, c.dynamic_stop_time_margin);
     c.nominal_speed = std::max(0.01, c.nominal_speed);
     c.max_speed = std::max(c.nominal_speed, c.max_speed);
     c.conflict_margin = std::max(0.0, c.conflict_margin);

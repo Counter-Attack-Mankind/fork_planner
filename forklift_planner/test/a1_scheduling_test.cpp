@@ -1,4 +1,5 @@
 #include "forklift_planner/multi_vehicle/a1/a1_coordinator.h"
+#include "forklift_planner/multi_vehicle/batch_progress.h"
 
 #include <iostream>
 #include <map>
@@ -111,6 +112,31 @@ A1Coordinator makeCoordinator(const MapParam& map_param,
 }  // namespace
 
 int main() {
+    {
+        std::vector<VehicleAgent> fleet{requestVehicle(0, 5.0), requestVehicle(1, 5.0)};
+        BatchProgress progress(fleet.size());
+        fleet[0].path_s = 1.0;
+        progress.observe(fleet, 0.1, 5, 5, 120);
+        for (int i = 1; i <= 1200; ++i) {
+            fleet[0].path_s = i % 2 ? 0.7 : 1.0;
+            ++fleet[0].path_gen;
+            fleet[1].path_s += 0.002;
+            const auto error = progress.observe(fleet, 0.1, 5, 5, 120);
+            if (error != (i == 1200 ? "NO_PROGRESS_V0" : ""))
+                return fail("retreat/replan must not renew task progress");
+        }
+        BatchProgress stalled(fleet.size());
+        for (auto& v : fleet) {
+            v.mode = VehicleMode::DWELL;
+            v.mission_phase = MissionPhase::UNLOAD_DWELL;
+            v.dwell_remaining = 5;
+        }
+        for (int i = 1; i <= 650; ++i) {
+            const auto error = stalled.observe(fleet, 0.1, 5, 5, 120);
+            if (error != (i == 650 ? "NO_PROGRESS_FLEET" : ""))
+                return fail("service exclusion must expire before the fleet timeout");
+        }
+    }
     MapParam map_param;
     MultiVehicleConfig config;
     config.prediction_step = 0.05;
@@ -227,6 +253,22 @@ int main() {
     }
 
     A1Coordinator handoff = makeCoordinator(map_param, config);
+    for (bool real : {false, true}) {
+        MultiVehicleConfig settings = config;
+        settings.real_mode = real;
+        auto tie = makeCoordinator(map_param, settings);
+        std::vector<VehicleAgent> group{departingOwner(30), requestVehicle(10, 2), requestVehicle(20, 5)};
+        group[2].a1_stopped_time = 60;
+        seedDepartureTransaction(tie, 30, 2, 10, 1);
+        seedBypassCounts(tie, {{10, 3}, {20, 3}});
+        tie.refreshPlanningContext(group, 45.0, 0, arrival_kinematics);
+        const int expected = real ? 10 : 20;
+        if (tie.futureA1Commitment().owner_id != 30 || tie.reservedA1Commitment().owner_id != expected)
+            return fail("only eligible simulation reservation ties may prefer measured standstill");
+        group[1].a1_stopped_time = 90;
+        tie.refreshPlanningContext(group, 45.0, 2, arrival_kinematics);
+        if (tie.reservedA1Commitment().owner_id != expected) return fail("standstill changed an existing reservation");
+    }
     std::vector<VehicleAgent> handoff_vehicles{
         departingOwner(30), requestVehicle(10, 2.0),
         requestVehicle(20, 5.0)};

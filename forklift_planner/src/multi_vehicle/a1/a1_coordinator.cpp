@@ -27,10 +27,6 @@ const char* missionPhaseName(MissionPhase phase) {
     return "UNKNOWN";
 }
 
-bool isB0ToB9Source(const VehicleAgent& vehicle) {
-    return vehicle.current_slot >= 0 && vehicle.current_slot <= 9;
-}
-
 const VehicleAgent* agentById(const std::vector<VehicleAgent>& vehicles,
                               int id) {
     for (const VehicleAgent& vehicle : vehicles) {
@@ -295,24 +291,121 @@ A1Coordinator::ArrivalSummary A1Coordinator::predictA1Arrivals(
 
 A1Coordinator::FutureA1Commitment A1Coordinator::selectFutureA1Owner(
     const std::vector<VehicleAgent>& vehicles,
-    const ArrivalSummary& summary, std::string* selection_reason) const {
+    const ArrivalSummary& summary, std::string* selection_reason, bool reservation) const {
     const double tie_window = std::max(0.02, cfg_.prediction_step);
     std::vector<FutureA1RankedCandidate> ranked;
     ranked.reserve(summary.candidates.size());
     int max_bypass_count = 0;
+    std::set<int> obstructed;
+    if (!cfg_.real_mode) {
+        for (const auto& item : summary.candidates) {
+            const auto* candidate = agentById(vehicles, item.first);
+            if (!candidate) continue;
+            VehicleAgent preview;
+            const bool future = candidate->mission_phase != MissionPhase::TO_A1;
+            if (future) {
+                preview = *candidate;
+                const int slot = candidate->active() ? candidate->target_slot : candidate->current_slot;
+                if (!pickup_leg_track_ || !pickup_leg_track_(slot, preview.track)) continue;
+                preview.path_gen = item.second.service_path_gen;
+                preview.path_s = 0;
+                candidate = &preview;
+            }
+            if (!candidate->track.hasMotionLimits()) continue;
+            for (const auto& front : vehicles) {
+                if (front.id == candidate->id || !front.active() || front.mission_phase != MissionPhase::TO_A1) continue;
+                // Both legs converge into one approach. A pickup that has
+                // not yet cleared its bay cannot pass a truck already using
+                // that approach, even if the latter is outside the ETA window.
+                if (future && !requiresA1OwnerAtLaunch(candidate->active() ? candidate->target_slot :
+                                                       candidate->current_slot, false) &&
+                    !requiresA1OwnerAtLaunch(front.current_slot, false) && dependencies_.current_conflict_zones) {
+                    for (const auto& zone : dependencies_.current_conflict_zones(*candidate, front)) {
+                        if (zone.aabb_min_y < map_param_.y7() && zone.aabb_max_y > map_param_.y6() &&
+                            zone.s_other_exit >= front.path_s) {
+                            obstructed.insert(candidate->id);
+                            break;
+                        }
+                    }
+                }
+                if (!future && !requiresA1OwnerAtLaunch(candidate->current_slot, false) &&
+                    !requiresA1OwnerAtLaunch(front.current_slot, false) && dependencies_.current_conflict_zones) {
+                    // Compare distance to the same merge, independent of which
+                    // direction the rear axle faces on the approach.
+                    const auto lead = front.track.poseAtS(front.path_s);
+                    const auto here = candidate->track.poseAtS(candidate->path_s);
+                    const auto distance_to_merge = [&](const VehicleAgent& truck) {
+                        const auto& path = truck.track.path();
+                        size_t i = path.size() - 1;
+                        while (i && path[i].y > map_param_.y6() + map_param_.vehicle_length) --i;
+                        const double offset = path[i].type == WpType::REVERSE
+                            ? -map_param_.rear_axle_to_center : map_param_.rear_axle_to_center;
+                        return truck.track.cumulative_s()[i] - truck.path_s - offset;
+                    };
+                    if (lead.y > map_param_.y5() && lead.x > map_param_.field_width / 2 &&
+                        here.y < map_param_.y7() &&
+                        distance_to_merge(front) + map_param_.vehicle_length < distance_to_merge(*candidate)) {
+                        for (const auto& zone : dependencies_.current_conflict_zones(*candidate, front)) {
+                            if (zone.aabb_max_y > map_param_.y6() &&
+                                zone.s_other_exit >= front.path_s && zone.s_self_exit >= candidate->path_s) {
+                                obstructed.insert(candidate->id);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (front.remainingS() >= candidate->remainingS()) continue;
+                if (future && dependencies_.current_conflict_zones) {
+                    for (const auto& zone : dependencies_.current_conflict_zones(*candidate, front)) {
+                        if (zone.s_self_enter <= 1.6 && zone.s_other_enter <= front.path_s + 1.8 &&
+                            zone.s_other_exit >= front.path_s && zone.aabb_min_y < map_param_.y7()) {
+                            obstructed.insert(candidate->id);
+                            break;
+                        }
+                    }
+                }
+                const auto body = makeBody(front.track.poseAtS(front.path_s), map_param_, 0.0);
+                const auto& path = candidate->track.path();
+                const auto& s = candidate->track.cumulative_s();
+                for (size_t i = path.size(); i-- > 0 && s[i] >= candidate->path_s;) {
+                    if (!overlaps(body, makeBody(path[i], map_param_, 0.0))) continue;
+                    obstructed.insert(candidate->id);
+                    break;
+                }
+            }
+        }
+    }
     for (const auto& item : summary.candidates) {
+        if (obstructed.count(item.first)) continue;
         max_bypass_count = std::max(max_bypass_count, bypassCount(item.second.vehicle_id));
     }
-    const bool starvation_priority = max_bypass_count >= kA1BypassThreshold;
+    const int threshold = cfg_.real_mode ? kA1BypassThreshold : cfg_.simulation_a1_bypass_threshold;
+    const bool starvation_priority = max_bypass_count >= threshold;
+    double longest_stop = 0;
+    bool wait_tie_break = false;
     for (const auto& item : summary.candidates) {
+        if (obstructed.count(item.first)) continue;
         if (starvation_priority &&
             bypassCount(item.second.vehicle_id) != max_bypass_count) {
             continue;
         }
+        if (reservation && starvation_priority && !cfg_.real_mode) {
+            const auto* vehicle = agentById(vehicles, item.first);
+            const double stopped = vehicle ? vehicle->a1_stopped_time : 0.0;
+            if (stopped + 1e-9 < longest_stop) {
+                wait_tie_break = true;
+                continue;
+            }
+            if (stopped > longest_stop + 1e-9) {
+                wait_tie_break |= !ranked.empty();
+                ranked.clear();
+                longest_stop = stopped;
+            }
+        }
         ranked.push_back({item.second.vehicle_id, item.second.arrival_time});
     }
     if (selection_reason != nullptr) {
-        *selection_reason = starvation_priority ? "bypass_count" : "eta";
+        *selection_reason = wait_tie_break ? "bypass_wait" : starvation_priority ? "bypass_count" : "eta";
     }
     const int best_id = selectFutureA1Candidate(
         ranked, tie_window, [&](int lhs, int rhs) {
@@ -480,7 +573,7 @@ void A1Coordinator::refreshReservedA1Owner(
     }
     std::string selection_reason;
     FutureA1Commitment reserved = selectFutureA1Owner(
-        vehicles, eligible, &selection_reason);
+        vehicles, eligible, &selection_reason, true);
     if (!reserved.valid()) return;
     reserved_a1_commitment_ = reserved;
     reservation_selection_reason_ = selection_reason;
@@ -1100,11 +1193,19 @@ A1Coordinator::A1LaunchAdmission A1Coordinator::checkA1LaunchAdmission(
     const bool exit_is_lo = exit.id < launch_candidate.id;
     const VehicleAgent& lo = exit_is_lo ? exit : launch_candidate;
     const VehicleAgent& hi = exit_is_lo ? launch_candidate : exit;
-    const auto blocks = dependencies_.compute_full_conflict_zones(lo, hi);
+    auto& cache = future_a1_conflict_cache_[{lo.id, hi.id}];
+    if (cache.gen_lo != lo.path_gen || cache.gen_hi != hi.path_gen) {
+        cache.blocks = dependencies_.compute_full_conflict_zones(lo, hi);
+        cache.gen_lo = lo.path_gen;
+        cache.gen_hi = hi.path_gen;
+    }
     const FutureA1ZoneSelection selected = selectFutureA1ProtectedZones(
-        blocks, exit_is_lo, service_owner.a1_departure_priority_until_s,
+        cache.blocks, exit_is_lo, service_owner.a1_departure_priority_until_s,
         launch_candidate.path_s);
-    if (isB0ToB9Source(launch_candidate)) {
+    const bool reserved_approach = !cfg_.real_mode && reserved_a1_commitment_.valid() &&
+        reserved_a1_commitment_.owner_id == launch_candidate.id &&
+        reserved_a1_commitment_.owner_path_gen == launch_candidate.path_gen;
+    if (!reserved_approach && requiresA1OwnerAtLaunch(launch_candidate.current_slot, cfg_.real_mode)) {
         for (size_t index : selected.protected_indices) {
             const ConflictZone& zone = selected.normalized_zones[index];
             if (!result.owner_uses_pending_preview &&
@@ -1126,6 +1227,22 @@ A1Coordinator::A1LaunchAdmission A1Coordinator::checkA1LaunchAdmission(
             upstream.s_other_enter, cfg_.a1_stop_margin);
         if (stop_s) {
             result.waiter_stop_s = *stop_s;
+            if (reserved_approach) {
+                // The reserved truck may only approach a protected stop if
+                // the rest of the owner's route also leaves room to brake.
+                for (const auto& zone : selected.normalized_zones) {
+                    if (zone.s_self_exit < service_owner.path_s ||
+                        zone.s_other_enter > *stop_s + map_param_.body_front_ext()) continue;
+                    if (!result.owner_uses_pending_preview &&
+                        requiresA1OwnerAtLaunch(launch_candidate.current_slot, false)) {
+                        result.requires_staging = true;
+                        break;
+                    }
+                    result.departure_resource_conflict = true;
+                    result.source_slot_hold = true;
+                    return result;
+                }
+            }
             // A parked vehicle must be able to clear its source-slot sweep
             // before it can stop at the frozen A1 departure boundary.
             result.spatial_stop_launch_infeasible =
@@ -1404,7 +1521,17 @@ void A1Coordinator::enforceA1EntryControl(
         formal->pending_dropoff_valid &&
         !formal->pending_dropoff_track.empty() &&
         formal->a1_departure_priority_until_s > 1e-9;
-    if (formal_ready) return;
+    // A waiter stopped in the top bend can block a reserved B8/B9 departure
+    // before the two vehicles reach the protected A1 exit. Keep its nose
+    // below the aisle until the corresponding service handoff.
+    const auto needs_top_aisle = [&](const FutureA1Commitment& commitment) {
+        const auto* candidate = commitment.valid() ? agentById(vehicles, commitment.owner_id) : nullptr;
+        return candidate && requestIdentityMatches(*candidate, commitment.owner_path_gen) &&
+               requiresA1OwnerAtLaunch(candidate->current_slot, cfg_.real_mode);
+    };
+    const bool top_request = !cfg_.real_mode &&
+        (needs_top_aisle(future_a1_commitment_) || needs_top_aisle(reserved_a1_commitment_));
+    if (formal_ready && !top_request) return;
 
     const int blocker_id = future_a1_commitment_.valid()
         ? future_a1_commitment_.owner_id
@@ -1419,9 +1546,20 @@ void A1Coordinator::enforceA1EntryControl(
             vehicle.track.empty()) {
             continue;
         }
-        const double stop_s = std::max(
+        double stop_s = std::max(
             0.0, vehicle.track.length() - map_param_.body_front_ext() -
                      std::max(0.0, cfg_.a1_stop_margin));
+        const bool protect_turn = top_request && vehicle.track.hasMotionLimits() &&
+            !requiresA1OwnerAtLaunch(vehicle.current_slot, false) &&
+            (!formal || formal->id != vehicle.id);
+        if (formal_ready && !protect_turn) continue;
+        if (protect_turn) {
+            const double boundary = map_param_.y7() - map_param_.body_front_ext() - 0.02;
+            const auto& points = vehicle.track.path();
+            size_t i = points.size() - 1;
+            while (i > 0 && points[i].y > boundary) --i;
+            stop_s = std::min(stop_s, vehicle.track.cumulative_s()[i]);
+        }
         const double distance = stop_s - vehicle.path_s;
         const double speed = std::max(0.0, vehicle.current_speed);
         const double stopping_distance =
@@ -1429,7 +1567,8 @@ void A1Coordinator::enforceA1EntryControl(
             speed * dt;
         if (distance > stopping_distance + 1e-9) continue;
         if (request_action) {
-            request_action(vehicle, VehicleAction::STOP, reason, blocker_id);
+            request_action(vehicle, VehicleAction::STOP,
+                           protect_turn ? "a1_approach_reserved" : reason, blocker_id);
         }
     }
 }
@@ -1529,8 +1668,7 @@ void A1Coordinator::refreshIntrusionCorrections(
             previous->second.waiter_path_gen == waiter->path_gen;
         if (!crossed && !inside && !correction_active) continue;
         
-        //检验回退库位是否是B0-B9，若是，则退回原库位。否则在原来计算的基础stop_s上多退一个阈值，防止车身入侵
-        const bool return_to_source_slot = isB0ToB9Source(*waiter);
+        const bool return_to_source_slot = requiresA1OwnerAtLaunch(waiter->current_slot, cfg_.real_mode);
         double target_s = return_to_source_slot ? 0.0   : std::max(0.0, commitment.waiter_stop_s -  kIntrusionRetreatClearance);
         while (!return_to_source_slot && target_s > 1e-9 &&
                !waiterPoseClearsFrozenClosure(commitment, target_s)) {

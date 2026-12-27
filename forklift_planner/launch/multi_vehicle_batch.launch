@@ -2,6 +2,10 @@
   <!-- 无头快速回归:狂跑 N 仿真分钟(确定性,不启 rviz/不按实时),节点退出码 1=有碰撞。
        用法:roslaunch forklift_planner multi_vehicle_batch.launch minutes:=120 -->
   <arg name="minutes" default="120"/>
+  <arg name="random_seed" default="2026"/>
+  <arg name="acceptance" default="false"/>
+  <arg name="record_trace" default="false"/>
+  <arg name="recovery" default="$(arg acceptance)"/>
   <arg name="one_shot" default="false"/>
   <arg name="a1_cycle_catalog_file" default="$(find forklift_planner)/config/a1_cycle_path_catalog.yaml"/>
   <arg name="debug_log_dir" default="$(find forklift_planner)/../log"/>
@@ -15,6 +19,17 @@
   <param name="/forklift_planner/multi_vehicle/a1_cycle_catalog_file"
          value="$(arg a1_cycle_catalog_file)"/>
   <param name="/forklift_planner/multi_vehicle/real_mode" value="false"/>
+  <param name="/forklift_planner/multi_vehicle/random_seed" value="$(arg random_seed)"/>
+  <group if="$(arg recovery)">
+    <rosparam command="load" file="$(find forklift_nlp_recovery)/config/recovery.yaml"
+              ns="/forklift_nlp_recovery"/>
+    <node pkg="forklift_nlp_recovery" type="recovery_visualizer_node"
+          name="forklift_nlp_recovery" output="screen">
+      <param name="case_dir" value="$(arg debug_log_dir)/cases"/>
+      <param name="results_dir" value="$(arg debug_log_dir)/results"/>
+      <param name="debug_output_file" value="$(arg debug_log_dir)/recovery_input.yaml"/>
+    </node>
+  </group>
 
   <node pkg="forklift_planner"
         type="multi_vehicle_patrol_node"
@@ -22,6 +37,8 @@
         output="screen" required="true">
     <param name="one_shot" value="$(arg one_shot)"/>
     <param name="batch_minutes" value="$(arg minutes)"/>
+    <param name="stress_watchdog_enabled" value="$(arg acceptance)"/>
+    <param name="record_trace" value="$(arg record_trace)"/>
     <param name="debug_log_dir" value="$(arg debug_log_dir)"/>
     <param name="debug_timeline_start" value="$(arg debug_timeline_start)"/>
     <param name="debug_timeline_end" value="$(arg debug_timeline_end)"/>

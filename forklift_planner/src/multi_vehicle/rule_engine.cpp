@@ -324,6 +324,14 @@ std::vector<RuleEngine::ConflictZone> RuleEngine::computeConflictZonesFull(
         }
     }
 
+    // Every row uses the same samples of the other path.
+    struct BodySample { double s; RoughWp pose; OBB body; };
+    std::vector<BodySample> columns;
+    for (double so = s_other_begin; so <= s_other_end + 1e-9; so += kStep) {
+        const double t = std::min(so, s_other_end);
+        const auto pose = other.track.poseAtS(t);
+        columns.push_back({t, pose, makeBody(pose, mp_, 0.0)});
+    }
     for (double ss = s_self_begin; ss <= s_self_end + 1e-9; ss += kStep) {
         const double ss_clamped = std::min(ss, s_self_end);
         // Static ConflictZone uses the same bare-body geometry as the timed
@@ -332,15 +340,14 @@ std::vector<RuleEngine::ConflictZone> RuleEngine::computeConflictZonesFull(
             self.track.poseAtS(ss_clamped), mp_, 0.0);
         std::vector<OverlapSample> row;
 
-        for (double so = s_other_begin; so <= s_other_end + 1e-9; so += kStep) {
-            const double so_clamped = std::min(so, s_other_end);
-            const OBB obb_o = makeBody(
-                other.track.poseAtS(so_clamped), mp_, 0.0);
+        for (const auto& column : columns) {
+            const double so_clamped = column.s;
+            const OBB& obb_o = column.body;
 
             if (!overlaps(obb_s, obb_o)) continue;
 
             const RoughWp ps = self.track.poseAtS(ss_clamped);
-            const RoughWp po = other.track.poseAtS(so_clamped);
+            const RoughWp& po = column.pose;
             OverlapSample sample;
             sample.s_self = ss_clamped;
             sample.s_other = so_clamped;
@@ -853,6 +860,130 @@ RuleEngine::A1LaunchAdmission RuleEngine::checkA1LaunchAdmission(
                                                    launch_candidate);
 }
 
+bool RuleEngine::needsPassageClearance(const VehicleAgent& entrant, const VehicleAgent& other,
+                                       double dt) const {
+    if (!entrant.active() || entrant.id == other.id || !entrant.track.hasMotionLimits()) return false;
+    const bool departing = entrant.mission_phase == MissionPhase::TO_A1 && dt == 0.0;
+    const auto& formal = a1_coordinator_.futureA1Commitment();
+    const auto& reserved = a1_coordinator_.reservedA1Commitment();
+    if (departing && !requiresA1OwnerAtLaunch(entrant.current_slot, false)) {
+        const auto waiting = [&](const auto& owner) {
+            return owner.valid() && owner.owner_id == other.id && owner.owner_path_gen == other.path_gen + 1 &&
+                !requiresA1OwnerAtLaunch(other.active() ? other.target_slot : other.current_slot, false);
+        };
+        if (waiting(formal) || (reserved.owner_id != entrant.id && formal.owner_id != entrant.id &&
+                                waiting(reserved))) return true;
+    }
+    if (!other.active() || !other.track.hasMotionLimits()) return false;
+    const double speed = entrant.current_speed;
+    const double brake = speed * dt + speed * speed / (2 * cfg_.max_decel);
+    const double clearance = mp_.vehicle_length / 2 + cfg_.conflict_margin;
+    // A parking reversal can sweep across both lanes in the second
+    // corridor. Hold following drop-offs on the straight west approach.
+    if (!departing && entrant.mission_phase == MissionPhase::TO_B && other.mission_phase == MissionPhase::TO_B) {
+        const auto here = entrant.track.poseAtS(entrant.path_s);
+        const auto front = other.track.poseAtS(other.path_s);
+        const auto parks_in_aisle = [&](const VehicleAgent& v) {
+            const double y = v.track.path().back().y;
+            return y > mp_.y4() + clearance && y < mp_.y7() - clearance;
+        };
+        if (here.x < mp_.row1_left_aisle && here.y > mp_.y6() &&
+            here.y < mp_.y6() + brake + 2 * clearance && front.y < mp_.y6() &&
+            (parks_in_aisle(entrant) || parks_in_aisle(other))) {
+            for (const auto& zone : findConflictZones(entrant, other))
+                if (zone.aabb_min_y < mp_.y6() && zone.s_other_exit >= other.path_s &&
+                    zone.s_self_exit >= entrant.path_s) return true;
+        }
+    }
+    // Preserve room to stop behind a queue on a shared approach. A follower
+    // has to brake before its nominal forecast reaches the stopped leader.
+    if (entrant.mission_phase == other.mission_phase &&
+        (entrant.mission_phase != MissionPhase::TO_B || entrant.path_s < other.path_s)) {
+        const double s = entrant.path_s, t = other.path_s;
+        const auto a = entrant.track.poseAtS(s), b = other.track.poseAtS(t);
+        if (std::hypot(a.x - b.x, a.y - b.y) < brake + 3 * mp_.vehicle_length) {
+            const auto next = entrant.track.poseAtS(s + 0.03), ahead = other.track.poseAtS(t + 0.03);
+            if ((next.x - a.x) * (ahead.x - b.x) + (next.y - a.y) * (ahead.y - b.y) > 0 &&
+                (next.x - a.x) * (b.x - a.x) + (next.y - a.y) * (b.y - a.y) > 0) {
+                const auto body = makeBody(b, mp_, 0.0);
+                for (double offset = 0.02; offset <= brake + clearance + 0.1; offset += 0.02)
+                    if (overlaps(makeBody(entrant.track.poseAtS(s + offset), mp_, 0.0), body)) return true;
+            }
+        }
+    }
+    if (departing) {
+        const auto source = entrant.track.path().front();
+        const auto position = other.track.poseAtS(other.path_s);
+        const auto ahead = [&](const auto& owner) {
+            return owner.valid() && owner.owner_id == other.id && owner.owner_path_gen == other.path_gen;
+        };
+        // Do not merge in front of a truck that already has the right-hand
+        // approach. Its final bend provides no room to overtake.
+        if (other.mission_phase == MissionPhase::TO_A1 &&
+            !requiresA1OwnerAtLaunch(entrant.current_slot, false) &&
+            !requiresA1OwnerAtLaunch(other.current_slot, false) &&
+            position.y < mp_.y6() && entrant.remainingS() <= other.remainingS() + 1.0 &&
+            (ahead(formal) || ahead(reserved) ||
+             (source.y > mp_.y5() - 0.1 && position.y > mp_.y4() && position.y < mp_.y5()))) return true;
+        if (source.y < mp_.y4() + 0.1) {
+            // The central shelf has only one opening. A vehicle starting below
+            // it cannot clear the turn if opposing traffic is already committed.
+            if (other.mission_phase == MissionPhase::TO_A1) {
+                // Once the preceding truck has finished its turn onto the
+                // spine, a follower can start the same cleared approach.
+                if (position.y >= mp_.y4() + mp_.body_front_ext()) return false;
+                const double clear_y = std::max(source.y, other.track.path().front().y) < mp_.y2() + 0.1
+                    ? mp_.y2() : mp_.y3() + mp_.body_front_ext();
+                const auto next = other.track.poseAtS(other.path_s + 0.05);
+                return position.y < clear_y || next.y < position.y + 0.04 ||
+                       std::abs(position.x - mp_.field_width / 2) > mp_.vehicle_width;
+            }
+        }
+        for (const auto& zone : findConflictZones(entrant, other)) {
+            // A stopped truck in the central opening or a final parking
+            // turn still needs the remainder of its sweep to clear the bay.
+            if (source.y < mp_.y4() + 0.1 && other.mission_phase == MissionPhase::TO_B &&
+                zone.s_other_exit >= other.path_s && zone.aabb_min_y < mp_.y5() &&
+                ((position.y < mp_.y4() && other.remainingS() < mp_.field_width) ||
+                 (other.track.path().back().y < mp_.y4() + 0.1 && position.y < mp_.y6() &&
+                  std::abs(position.x - mp_.field_width / 2) < mp_.corridor_height &&
+                  zone.s_other_enter - other.path_s < mp_.corridor_height))) return true;
+            if (other.mission_phase == MissionPhase::TO_B && requiresA1OwnerAtLaunch(entrant.current_slot, false) &&
+                zone.s_other_exit >= other.path_s && zone.s_self_enter < 1.25) return true;
+            // A single connected block may span the merge and the entire
+            // common tail to A1. Check only traffic still near the bay.
+            if (other.mission_phase == MissionPhase::TO_A1 &&
+                position.y > std::max(source.y, mp_.y5()) + mp_.corridor_height) continue;
+            if (zone.aabb_min_y < mp_.y5() && other.mission_phase == MissionPhase::TO_B &&
+                zone.s_other_exit >= other.path_s && zone.s_other_enter - other.path_s < clearance +
+                    other.current_speed * other.current_speed / (2 * cfg_.max_decel) + other.current_speed / 10.0)
+                return true;
+            if (other.mission_phase == MissionPhase::TO_B && zone.aabb_min_y < mp_.y5() &&
+                zone.s_other_enter - other.path_s > clearance) continue;
+            if (zone.s_self_enter > 1.6 || zone.s_other_exit < other.path_s ||
+                zone.s_other_enter > other.path_s + 1.8) continue;
+            if (zone.aabb_min_y < mp_.y7() && zone.s_self_exit - zone.s_self_enter > 0.15)
+                return true;
+        }
+    } else if (entrant.mission_phase == MissionPhase::TO_B && other.mission_phase == MissionPhase::TO_B &&
+               entrant.path_s < other.path_s && entrant.track.path().back().y < mp_.y4() + 0.1 &&
+               other.track.path().back().y < mp_.y4() + 0.1) {
+        const double y = entrant.track.poseAtS(entrant.path_s).y;
+        if (y < mp_.y5() + brake && y > mp_.y4()) {
+            for (const auto& zone : findConflictZones(entrant, other))
+                if (zone.aabb_min_y < mp_.y4() && zone.s_other_exit >= other.path_s) return true;
+        }
+    } else if (entrant.mission_phase == MissionPhase::TO_B && other.mission_phase == MissionPhase::TO_A1 &&
+               other.track.poseAtS(other.path_s).y < mp_.y5() + mp_.vehicle_length) {
+        for (const auto& zone : findConflictZones(entrant, other)) {
+            if (zone.aabb_min_y > mp_.y5() || zone.s_other_exit < other.path_s) continue;
+            const double entry = zone.s_self_enter - entrant.path_s;
+            if (entry > 0 && entry <= brake + 2 * clearance) return true;
+        }
+    }
+    return false;
+}
+
 RuleEngine::SlotDepartureAdmission RuleEngine::checkSlotDepartureAdmission(
     const VehicleAgent* service_owner,
     const VehicleAgent& launch_candidate,
@@ -875,7 +1006,52 @@ RuleEngine::SlotDepartureAdmission RuleEngine::checkSlotDepartureAdmission(
         }
     }
 
-    (void)vehicles;
+    if (result.clear && !cfg_.real_mode) {
+        const auto& reserved = a1_coordinator_.reservedA1Commitment();
+        const bool staged = service_owner && service_owner->active() &&
+            service_owner->mission_phase == MissionPhase::TO_B &&
+            reserved.valid() && reserved.owner_id == launch_candidate.id &&
+            reserved.owner_path_gen == launch_candidate.path_gen &&
+            requiresA1OwnerAtLaunch(launch_candidate.current_slot, false) &&
+            launch_candidate.track.hasMotionLimits() &&
+            result.a1.waiter_stop_s > launch_candidate.slot_departure_clear_s + 1e-9;
+        for (const auto& other : vehicles) {
+            if ((result.a1.requires_staging && service_owner && other.id == service_owner->id) ||
+                needsPassageClearance(launch_candidate, other, 0.0)) {
+                if (staged && other.id == service_owner->id) {
+                    // Keep the rear axle in the departure sweep. Check every
+                    // intermediate body against the entire remaining exit,
+                    // including parking after the protected A1 prefix.
+                    const double stop = std::min(mp_.vehicle_length - cfg_.conflict_margin,
+                                                 launch_candidate.slot_departure_clear_s);
+                    bool safe = stop > 0.0;
+                    for (double s = 0.0; safe; s += 0.005) {
+                        const auto body = makeBody(launch_candidate.track.poseAtS(std::min(stop, s)), mp_, 0.01);
+                        for (const auto& v : vehicles) {
+                            if (v.id == launch_candidate.id || v.track.empty()) continue;
+                            const double end = v.id == other.id ? v.track.length() : v.path_s;
+                            for (double t = v.path_s; ; t += 0.005) {
+                                if (overlaps(body, makeBody(v.track.poseAtS(std::min(end, t)), mp_, 0))) {
+                                    safe = false;
+                                    break;
+                                }
+                                if (t >= end) break;
+                            }
+                            if (!safe) break;
+                        }
+                        if (s >= stop) break;
+                    }
+                    if (safe) {
+                        result.approach_stop_s = stop;
+                        continue;
+                    }
+                }
+                result.clear = false;
+                result.blocker_id = other.id;
+                break;
+            }
+        }
+    }
     (void)prediction_horizon;
     return result;
 }
@@ -1218,8 +1394,19 @@ void RuleEngine::resolvePairwiseConflicts(std::vector<VehicleAgent>& vehicles,
                 forced_stationary[i] = true;
                 predictions[i] = predictStationaryTrajectory(
                     vehicle, mp_, cfg_, horizon);
-            } else 
-                predictions[i] = predictTrajectory(vehicle, mp_, cfg_, VehicleAction::NOMINAL, horizon);
+            } else {
+                VehicleAction prediction = VehicleAction::NOMINAL;
+                if (!cfg_.real_mode && !deadlock_manager_.directive().active()) {
+                    for (const auto& other : vehicles) {
+                        if (needsPassageClearance(vehicle, other, dt)) {
+                            applyActionRequest(vehicle, VehicleAction::STOP, "passage_clearance", other.id);
+                            prediction = VehicleAction::STOP;
+                            break;
+                        }
+                    }
+                }
+                predictions[i] = predictTrajectory(vehicle, mp_, cfg_, prediction, horizon);
+            }
             continue;
         }
             //对于非active车辆，即不在道路上的
@@ -1230,15 +1417,24 @@ void RuleEngine::resolvePairwiseConflicts(std::vector<VehicleAgent>& vehicles,
         } else if ((vehicle.mode == VehicleMode::DWELL || vehicle.mode == VehicleMode::NEED_TASK) &&
                     (vehicle.mission_phase == MissionPhase::UNLOAD_DWELL || vehicle.mission_phase == MissionPhase::TO_A1) && pickup_leg_track_) 
         {
-            // B0-B9：只有本轮合法 A1 owner 才允许预测未来出库运动
-            const bool is_b0_b9 = vehicle.current_slot >= 0 && vehicle.current_slot <= 9;
+            const bool needs_owner = requiresA1OwnerAtLaunch(vehicle.current_slot, cfg_.real_mode);
             const auto& commitment =    a1_coordinator_.futureA1Commitment();
             const bool owns_a1 = commitment.valid() &&  commitment.owner_id == vehicle.id && commitment.owner_path_gen == vehicle.path_gen + 1;
 
-            if (!is_b0_b9 || owns_a1)  //如果在库位的不是B0-B9,或者是B0-B9的车但是属于A1 onwer，那么可以开始普通TTC预测
-            {       PathTrack pickup_track;
-                if (pickup_leg_track_(vehicle.current_slot, pickup_track)) 
+            // A reservation alone cannot launch a parked truck. An admitted
+            // approach installs its actual track and forces a fresh rollout.
+            if (!needs_owner || owns_a1) {
+                PathTrack pickup_track;
+                if (pickup_leg_track_(vehicle.current_slot, pickup_track))
                     known_future = prepareFutureLeg(i, pickup_track, MissionPhase::TO_A1, LegTargetKind::A1);
+                if (known_future && !cfg_.real_mode) {
+                    for (const auto& other : vehicles) {
+                        if (!needsPassageClearance(prediction_vehicles[i], other, 0.0)) continue;
+                        predicts_future_leg[i] = known_future = false;
+                        prediction_vehicles[i] = vehicle;
+                        break;
+                    }
+                }
             }
         }
         if (known_future) {
@@ -2267,9 +2463,14 @@ void RuleEngine::enforceForwardClearance(std::vector<VehicleAgent>& vehicles,
         }
         const MotionOverride motion = motionOverrideFor(v.id);
         if (motion.motion == RecoveryMotion::HOLD) return v.path_s;
-        const double desired = motion.motion == RecoveryMotion::RETREAT
+        double desired = motion.motion == RecoveryMotion::RETREAT
             ? cfg_.deadlock_retreat_speed
             : speedForAction(v.requested_action);
+        if (v.track.hasMotionLimits()) {
+            const bool retreat = motion.motion == RecoveryMotion::RETREAT;
+            const double end = retreat || motion.motion == RecoveryMotion::FORWARD ? motion.target_s : v.approach_stop_s;
+            desired = v.track.speedLimit(v.path_s, v.current_speed, dt, cfg_.max_decel, desired, retreat, end);
+        }
         double next_speed = std::max(0.0, v.current_speed);
         if (desired > next_speed) {
             next_speed = std::min(
@@ -2287,6 +2488,28 @@ void RuleEngine::enforceForwardClearance(std::vector<VehicleAgent>& vehicles,
         return motion.motion == RecoveryMotion::FORWARD
             ? std::min(motion.target_s, forward_s) : forward_s;
     };
+    // At the next control point a STOP still requires several moving samples.
+    // Check the two braking trajectories before committing the current action.
+    auto brakingConflict = [&](const VehicleAgent& a, double sa, const VehicleAgent& b, double sb) {
+        if (!a.track.hasMotionLimits() || cfg_.max_decel <= 0 || dt <= 0) return false;
+        double va = (sa - a.path_s) / dt, vb = (sb - b.path_s) / dt;
+        const double dv = cfg_.max_decel * dt;
+        const auto pa = a.track.poseAtS(sa), pb = b.track.poseAtS(sb);
+        const double radius = std::hypot(mp_.body_front_ext(), mp_.vehicle_width / 2);
+        if (std::hypot(pa.x - pb.x, pa.y - pb.y) >
+            2 * radius + (va * va + vb * vb) / (2 * cfg_.max_decel)) return false;
+        while (std::abs(va) > dv || std::abs(vb) > dv) {
+            va = std::copysign(std::max(0.0, std::abs(va) - dv), va);
+            vb = std::copysign(std::max(0.0, std::abs(vb) - dv), vb);
+            const int n = std::max(1, static_cast<int>(std::ceil(dt * std::max(std::abs(va), std::abs(vb)) / 0.004)));
+            for (int i = 0; i < n; ++i) {
+                sa += va * dt / n;
+                sb += vb * dt / n;
+                if (overlaps(bodyAt(a, sa), bodyAt(b, sb))) return true;
+            }
+        }
+        return false;
+    };
     for (VehicleAgent& v : vehicles) {
         if (!v.active()) continue;
         const MotionOverride motion = motionOverrideFor(v.id);
@@ -2303,7 +2526,8 @@ void RuleEngine::enforceForwardClearance(std::vector<VehicleAgent>& vehicles,
         for (const VehicleAgent& o : vehicles) {
             if (o.id == v.id) continue;
             if (o.mode == VehicleMode::NEED_TASK || o.track.empty()) continue;
-            if (overlaps(body, bodyAt(o, nextS(o)))) {
+            const double other_s = nextS(o);
+            if (overlaps(body, bodyAt(o, other_s)) || brakingConflict(v, s_end, o, other_s)) {
                 block_id = o.id;
                 break;
             }
@@ -2902,6 +3126,19 @@ void RuleEngine::decide(std::vector<VehicleAgent>& vehicles, double dt,
 
     refreshDepartureClusterCommitments(vehicles);
     resolvePairwiseConflicts(vehicles, dt, pairwise_horizon,reuse_ordinary_coordination);
+    if (reuse_ordinary_coordination && !cfg_.real_mode && !deadlock_manager_.directive().active()) {
+        // The ordinary TTC action is frozen for this period. A following
+        // truck can still reach a narrow entry between successive plans.
+        for (auto& v : vehicles) {
+            if (v.mission_phase != MissionPhase::TO_B) continue;
+            for (const auto& other : vehicles) {
+                if (other.mission_phase == MissionPhase::TO_B && needsPassageClearance(v, other, dt)) {
+                    applyActionRequest(v, VehicleAction::STOP, "passage_clearance", other.id);
+                    break;
+                }
+            }
+        }
+    }
     enforceFutureA1Admission(vehicles, dt);
     a1_coordinator_.enforceA1EntryControl(
         vehicles, dt, [this](VehicleAgent& vehicle, VehicleAction action,

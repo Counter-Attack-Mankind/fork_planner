@@ -71,6 +71,8 @@ forklift_planner:
     a1_stop_margin: 0.30
     # Future A1 owner reservation window only; independent of rolling/TTC horizons.
     a1_owner_horizon: 25.0      # s
+    simulation_a1_owner_horizon: 45.0  # s，仅仿真，覆盖前两条走廊的限速回程及装卸等待
+    simulation_a1_bypass_threshold: 1  # 仅仿真；实车保持 3 次
     rolling_horizon: 15.0         # s，每次生成未来多长时间的轨迹
     rolling_refresh_period: 2.0   # s，每隔多久重新计算并覆盖发布轨迹
 
@@ -89,7 +91,7 @@ forklift_planner:
     dynamic_speed_near_threshold: 5.0
     # Ordinary NEAR STOP time reserve: first_t <= rolling refresh period
     # + CREEP braking time + this margin. Unit: s.
-    dynamic_stop_time_margin: 0.10
+    dynamic_stop_time_margin: -0.50  # 保留原 STOP 实际偏置（s）
 
     # 离散动作速度比例
     creep_ratio: 0.25

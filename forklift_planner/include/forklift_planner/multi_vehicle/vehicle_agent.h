@@ -12,6 +12,11 @@
 namespace forklift_planner {
 namespace multi_vehicle {
 
+// The re-enabled simulation bays face the same single A1 approach.
+inline bool requiresA1OwnerAtLaunch(int slot, bool real_mode) {
+    return (slot >= 0 && slot <= 9) || (!real_mode && slot >= 10 && slot <= 18 && slot % 2 == 0);
+}
+
 enum class VehicleAction {
     STOP = 0,
     CREEP = 1,
@@ -72,12 +77,17 @@ struct VehicleAgent {
     // this blocks replanning for one complete rolling decision period.
     double ttc_stop_hold_remaining = 0.0;
     double wait_time = 0.0;
+    double a1_stopped_time = 0.0;  // Actual sim standstill after unloading or on the pickup leg.
     double dwell_remaining = 0.0;
     double path_s = 0.0;
     double current_speed = 0.0;
     // Rear-axle path coordinate at which the complete body has cleared the
     // source B-slot sweep. Zero means this leg has no slot-departure phase.
     double slot_departure_clear_s = 0.0;
+    // Additional simulation stop before the A1 stop line, bound to an actual exit leg.
+    double approach_stop_s = -1.0;
+    int approach_owner = -1;
+    int approach_owner_gen = -1;
 
     // Simulation A1 preview: the B destination and A1->B path are prepared
     // as soon as pickup dwell starts, but they are not executed until the

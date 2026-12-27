@@ -327,13 +327,14 @@ public:
 
     struct SlotDepartureAdmission {
         bool clear = true;
+        double approach_stop_s = -1.0;
         bool a1_departure_conflict = false;
         int blocker_id = -1;
         A1LaunchAdmission a1;
     };
 
-    // A1-specific pre-activation gate. Ordinary road conflicts are handled by
-    // the unified rolling 15 s coordinator, including future departures.
+    // A1 pre-activation gate plus simulation-only narrow aisle admission.
+    // Admitted departures still use the rolling road conflict predictor.
     SlotDepartureAdmission checkSlotDepartureAdmission(
         const VehicleAgent* service_owner,
         const VehicleAgent& launch_candidate,
@@ -454,6 +455,8 @@ private:
     // 没刹→NOMINAL 直撞停着的车→十字楔死」的漏洞。比硬护栏早刹留余量。
     void enforceForwardClearance(std::vector<VehicleAgent>& vehicles,
                                  double dt);
+    bool needsPassageClearance(const VehicleAgent& entrant, const VehicleAgent& other,
+                               double dt) const;
     void resolveTargetSlotOccupancy(std::vector<VehicleAgent>& vehicles);
     void applyRequestedActions(std::vector<VehicleAgent>& vehicles, double dt);
     void applyRecoveryPolicy(std::vector<VehicleAgent>& vehicles);

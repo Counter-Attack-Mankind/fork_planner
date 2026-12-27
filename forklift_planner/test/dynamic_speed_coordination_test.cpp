@@ -315,7 +315,8 @@ int main() {
         config.rolling_refresh_period +
         config.nominal_speed * config.creep_ratio / config.max_decel +
         config.dynamic_stop_time_margin;
-    if (!near(base_stop.stop_threshold, expected_threshold) ||
+    if (!near(config.dynamic_stop_time_margin, -0.50) ||
+        !near(base_stop.stop_threshold, expected_threshold) ||
         !base_stop.stop_required ||
         evaluateTtcStopBoundary(3.8, VehicleAction::CREEP, config).
             stop_required ||
@@ -335,18 +336,18 @@ int main() {
 
     MultiVehicleConfig faster_creep = config;
     faster_creep.creep_ratio = 0.50;
-    if (evaluateTtcStopBoundary(2.35, VehicleAction::CREEP, config).
+    if (evaluateTtcStopBoundary(1.75, VehicleAction::CREEP, config).
             stop_required ||
-        !evaluateTtcStopBoundary(2.35, VehicleAction::CREEP,
+        !evaluateTtcStopBoundary(1.75, VehicleAction::CREEP,
                                  faster_creep).stop_required) {
         return fail("creep ratio did not move TTC STOP boundary");
     }
 
     MultiVehicleConfig weaker_brake = config;
     weaker_brake.max_decel = 0.10;
-    if (evaluateTtcStopBoundary(2.40, VehicleAction::CREEP, config).
+    if (evaluateTtcStopBoundary(1.80, VehicleAction::CREEP, config).
             stop_required ||
-        !evaluateTtcStopBoundary(2.40, VehicleAction::CREEP,
+        !evaluateTtcStopBoundary(1.80, VehicleAction::CREEP,
                                  weaker_brake).stop_required) {
         return fail("max deceleration did not move TTC STOP boundary");
     }
@@ -354,7 +355,7 @@ int main() {
     // Distinct vehicle TTCs and action speeds must produce distinct safety
     // decisions: priority=NOMINAL needs more braking time here, while the
     // yielding CREEP vehicle remains outside its own STOP boundary.
-    const double distinct_priority_ttc = 2.50;
+    const double distinct_priority_ttc = 1.90;
     const double distinct_yielding_ttc = 3.00;
     const auto distinct_priority_stop = evaluateTtcStopBoundary(
         distinct_priority_ttc, VehicleAction::NOMINAL, config);

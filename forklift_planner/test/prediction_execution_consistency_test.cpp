@@ -184,6 +184,32 @@ int main() {
     config.prediction_step = 0.05;
     config.prediction_horizon = 15.0;
 
+    // An admitted reservation must brake to the intermediate point in
+    // both the ordinary forecast and the 10 Hz execution model.
+    for (double dt : {0.05, 0.1}) {
+        auto simulation = config;
+        simulation.prediction_step = dt;
+        VehicleAgent v;
+        v.mode = VehicleMode::ACTIVE;
+        v.track.set(RoughPath{wp(0, 0, 0), wp(1, 0, 0)});
+        v.track.setMotionLimits(map_param, simulation.lat_accel_max);
+        v.approach_stop_s = 0.171;
+        const auto approach = predictTrajectory(v, map_param, simulation, VehicleAction::NOMINAL, 4.0);
+        double speed = 0.0;
+        for (const auto& step : approach) {
+            if (step.s > v.approach_stop_s + 1e-8 ||
+                speed - step.speed > simulation.max_decel * dt + 1e-8)
+                return fail("staged approach overshot or exceeded braking limit");
+            speed = step.speed;
+        }
+        if (approach.empty() || std::abs(approach.back().s - v.approach_stop_s) > 1e-8 || speed > 1e-8)
+            return fail("reserved vehicle did not stop at the intermediate point");
+        v.path_s = v.approach_stop_s;
+        v.approach_stop_s = -1;
+        const auto released = predictTrajectory(v, map_param, simulation, VehicleAction::NOMINAL, 2.0);
+        if (released.back().s <= v.path_s) return fail("staged approach did not resume");
+    }
+
     struct Case {
         const char* name;
         VehicleAction action;

@@ -122,6 +122,7 @@ public:
         bool owner_uses_pending_preview = false;
         size_t protected_zone_count = 0;
         double waiter_stop_s = -1.0;
+        bool requires_staging = false;
     };
 
     struct WaiterStopConstraint {
@@ -273,7 +274,7 @@ private:
     FutureA1Commitment selectFutureA1Owner(
         const std::vector<VehicleAgent>& vehicles,
         const ArrivalSummary& summary,
-        std::string* selection_reason = nullptr) const;
+        std::string* selection_reason = nullptr, bool reservation = false) const;
     FutureA1Commitment retainLockedFutureA1Owner(
         const std::vector<VehicleAgent>& vehicles,
         const ArrivalSummary& summary, std::string& retain_reason) const;
