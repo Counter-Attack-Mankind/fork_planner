@@ -341,6 +341,14 @@ int main() {
     spine[1].path_s = 1.5;
     spine_engine.decide(spine, 0.1, 15.0, true);
     if (spine[0].requested_action == VehicleAction::STOP) return fail("spine still blocked after crossing cleared");
+    // A truck that has crossed the junction can turn back to park.
+    // A new entry hold here would pin the pickup inside the return sweep.
+    ++spine[1].path_gen;
+    spine[1].track.set({wp(1.88, 2.67, 2 * kHalfPi), wp(1.15, 2.67, 2 * kHalfPi)});
+    spine[1].track.setMotionLimits(map_param, config.lat_accel_max);
+    spine[1].path_s = 0.1;
+    spine_engine.decide(spine, 0.1, 15.0, true);
+    if (spine[0].reason == "passage_clearance") return fail("entry hold imposed inside a parking sweep");
 
     // A TTC safety STOP owns one complete rolling period. Its prediction
     // decelerates from the current real speed before becoming stationary; the

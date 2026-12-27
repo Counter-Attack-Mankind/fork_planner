@@ -985,9 +985,11 @@ bool RuleEngine::needsPassageClearance(const VehicleAgent& entrant, const Vehicl
         const auto crossing = other.track.poseAtS(other.path_s);
         const double target_y = other.track.path().back().y;
         if (here.y >= mp_.y5() && here.y < mp_.y5() + mp_.body_front_ext() &&
-            crossing.y < mp_.y6() && target_y > mp_.y4() + clearance && target_y < mp_.y7() - clearance) {
+            crossing.x < here.x && crossing.y < mp_.y6() &&
+            target_y > mp_.y4() + clearance && target_y < mp_.y7() - clearance) {
             for (const auto& zone : findConflictZones(entrant, other))
-                if (zone.aabb_min_y > mp_.y5() && zone.s_self_enter - entrant.path_s < brake + clearance &&
+                if (zone.aabb_min_y > mp_.y5() && zone.s_self_enter > entrant.path_s &&
+                    zone.s_self_enter - entrant.path_s < brake + clearance &&
                     zone.s_other_enter - other.path_s < mp_.corridor_height &&
                     zone.s_other_exit >= other.path_s) return true;
         }
