@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <iomanip>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -777,6 +778,10 @@ private:
         trajectory_pub_.publish(message);
         locked_.submitted = true;
         locked_.solver_result.execution_published = true;
+        std::string error;
+        if (!locked_.case_directory.empty() &&
+            !saveNlpSolveResult(locked_.solver_result, locked_.case_directory, error))
+            ROS_WARN("[nlp_recovery] publication record failed: %s", error.c_str());
         ROS_WARN("[nlp_recovery][auto] submitted recovery_id=%llu vehicles=%zu",
                  static_cast<unsigned long long>(locked_.recovery_id),
                  message.vehicles.size());
@@ -928,6 +933,19 @@ private:
             }
         }
         locked_.build = input_builder_->build(snapshot, cycle_ids, "auto_cooperative");
+        // Retain the existing STC and first-exit construction. Reduce the
+        // inset discount only where it preserves all three frozen starts.
+        if (locked_.build.complete && !locked_.build.input.vehicles.empty()) {
+            auto padded = config_;
+            padded.stc_inset_reduction = std::min(0.015, config_.stc_inset_reduction);
+            CorridorBuilder strict(map_param_, map_->shelf_blocks(), padded);
+            OptimizationInputBuilder builder(strict, locked_.build.input.vehicles.front().parameters);
+            auto safe = builder.build(snapshot, cycle_ids, "auto_cooperative");
+            if (safe.complete && safe.input.valid &&
+                std::none_of(safe.input.vehicles.begin(), safe.input.vehicles.end(),
+                             [](const auto& v) { return v.initial_state_corrected; }))
+                locked_.build = std::move(safe);
+        }
         locked_.geometry_vehicles = locked_.build.input.vehicles;
         writeDebugInput(locked_.build);
         if (!locked_.build.complete || !locked_.build.input.valid ||
@@ -948,8 +966,10 @@ private:
                      vehicle.safe_stc.max_x, vehicle.safe_stc.min_y,
                      vehicle.safe_stc.max_y, vehicle.path_gen);
         }
+        auto grid = initial_guess_config_;
+        grid.node_count = std::max<size_t>(41, grid.node_count);
         locked_.actual_initial_guess =
-            cooperative_initial_guess_generator_->generate(locked_.build.input);
+            CooperativeInitialGuessGenerator(grid).generate(locked_.build.input);
         locked_.original_initial_guess = locked_.actual_initial_guess;
         locked_.result_saved = false;
         const CaseSaveResult saved = createResultArtifacts(
@@ -986,8 +1006,11 @@ private:
             ROS_ERROR("[COOP_NLP] solve rejected: %s", result.reason.c_str());
             return false;
         }
-        ROS_INFO("[COOP_NLP] safe soft-terminal experiment saved for offline replay; "
-                 "execution and task-path rejoin remain disabled");
+        if (!result.execution_publish_eligible) {
+            ROS_ERROR("[COOP_NLP] connector rejected: %s", result.reason.c_str());
+            return false;
+        }
+        submitLockedTrajectory();
         return true;
     }
 
@@ -1251,7 +1274,90 @@ private:
         }
     }
 
-    NlpSolveResult solveAndSave(const OptimizationInputBuildResult& build,
+    bool appendCooperativeRejoin(NlpOptimizationInput& input, NlpSolveResult& result,
+                                 const CaseSaveResult& saved, std::string& reason) {
+        auto connection = input;
+        for (size_t i = 0; i < connection.vehicles.size(); ++i) {
+            auto& v = connection.vehicles[i];
+            if (v.terminal.path_gen != v.path_gen ||
+                v.terminal.path_s <= v.frozen_path_s + 1e-4 || v.original_path.empty() ||
+                v.terminal.path_s > v.original_path.back().s + 1e-6) {
+                reason = "no forward rejoin on the frozen path of V" + std::to_string(v.id);
+                return false;
+            }
+            const auto& last = result.vehicles[i].nodes.back();
+            if (std::abs(last.signed_speed) > 1e-5) {
+                reason = "nonstationary cooperative endpoint";
+                return false;
+            }
+            v.frozen_initial_state.rear_axle_pose = last.rear_axle_pose;
+            v.frozen_initial_state.steering_valid = true;
+            v.frozen_initial_state.steering_angle = last.front_steer;
+            v.initial_state = v.frozen_initial_state;
+        }
+        // In a narrow STC, returning to distant soft targets may require two
+        // trucks to exchange places. Rejoin the longer leg before that crossing.
+        for (auto& v : connection.vehicles) {
+            const auto& start = v.initial_state.rear_axle_pose;
+            for (const auto& other : connection.vehicles) {
+                if (v.id == other.id || v.terminal.path_s - v.frozen_path_s <=
+                    other.terminal.path_s - other.frozen_path_s) continue;
+                const auto& p = other.initial_state.rear_axle_pose;
+                const auto& q = other.terminal.pose;
+                if ((start.x - p.x) * (v.terminal.pose.x - q.x) +
+                    (start.y - p.y) * (v.terminal.pose.y - q.y) >= 0) continue;
+                for (const auto& point : v.original_path) {
+                    if (point.s < v.frozen_path_s + 0.05 || point.s >= v.terminal.path_s) continue;
+                    if ((start.x - p.x) * (point.pose.x - q.x) +
+                        (start.y - p.y) * (point.pose.y - q.y) <= 0) continue;
+                    v.terminal = {point.pose, point.s, v.path_gen, point.type};
+                    break;
+                }
+            }
+        }
+        auto grid = initial_guess_config_;
+        grid.node_count = std::max<size_t>(41, grid.node_count);
+        auto guess = CooperativeInitialGuessGenerator(grid).generate(connection);
+        if (!guess.generated) { reason = guess.reason; return false; }
+        // A lateral correction can need multiple gear changes at low speed.
+        guess.total_time = std::max(7.0, guess.total_time);
+        auto connector = cooperative_nlp_solver_->connect(connection, guess);
+        const bool valid = optimizedTrajectoryComplete(connection, connector, reason) &&
+                           connector.validation.max_terminal_error <= 1e-5;
+        connector.task_path_rejoin_eligible = valid;
+        if (saved.success) {
+            const auto directory = saved.case_directory + "/connector";
+            std::error_code ec;
+            std::filesystem::create_directories(directory, ec);
+            std::string error;
+            if (ec || !saveNlpSolveResult(connector, directory, error))
+                ROS_WARN("[COOP_NLP] connector log error: %s", error.c_str());
+        }
+        if (!valid) {
+            reason = "connector: " + connector.reason + " / " + reason;
+            return false;
+        }
+        for (size_t i = 0; i < result.vehicles.size(); ++i) {
+            input.vehicles[i].terminal = connection.vehicles[i].terminal;
+            auto& nodes = result.vehicles[i].nodes;
+            const auto& suffix = connector.vehicles[i].nodes;
+            nodes.back().acceleration = suffix.front().acceleration;
+            nodes.back().steer_rate = suffix.front().steer_rate;
+            for (size_t j = 1; j < suffix.size(); ++j) {
+                auto point = suffix[j];
+                point.index = nodes.size();
+                point.time += result.total_time;
+                nodes.push_back(point);
+            }
+        }
+        result.node_count += connector.node_count - 1;
+        result.total_time += connector.total_time;
+        result.average_dt = result.total_time / (result.node_count - 1);
+        result.reason = "validated soft-terminal solve and synchronized Euler rejoin";
+        return true;
+    }
+
+    NlpSolveResult solveAndSave(OptimizationInputBuildResult& build,
                                 const NlpInitialGuess& guess,
                                 const CaseSaveResult& saved,
                                 bool cooperative = false) {
@@ -1261,16 +1367,26 @@ private:
         std::string completeness_reason;
         const bool trajectory_complete = optimizedTrajectoryComplete(
             build.input, result, completeness_reason);
+        result.execution_publish_eligible = trajectory_complete;
         if (cooperative) {
-            result.execution_publish_eligible = false;
-            result.task_path_rejoin_eligible = false;
-            completeness_reason = trajectory_complete ?
-                "cooperative soft-terminal experiment is offline-only; path rejoin is not implemented" :
-                completeness_reason;
-            ROS_INFO("[COOP_NLP] execution disabled: %s",
-                     completeness_reason.c_str());
-        } else {
-            result.execution_publish_eligible = trajectory_complete;
+            if (saved.success) {
+                const auto directory = saved.case_directory + "/soft_terminal";
+                std::error_code ec;
+                std::filesystem::create_directories(directory, ec);
+                std::string error;
+                result.execution_publish_eligible = false;
+                if (ec || !saveNlpSolveResult(result, directory, error))
+                    ROS_WARN("[COOP_NLP] soft terminal record failed: %s", error.c_str());
+            }
+            result.task_path_rejoin_eligible = trajectory_complete &&
+                appendCooperativeRejoin(build.input, result, saved, completeness_reason);
+            if (saved.success && result.task_path_rejoin_eligible) {
+                std::string error;
+                if (!writeOptimizationInputDebugFile(build, saved.case_directory + "/rejoin_targets.yaml", error))
+                    ROS_WARN("[COOP_NLP] rejoin record failed: %s", error.c_str());
+            }
+            result.execution_publish_eligible = result.task_path_rejoin_eligible;
+            if (trajectory_complete && !result.task_path_rejoin_eligible) result.reason = completeness_reason;
         }
         if (!cooperative && result.solver_success &&
             !result.execution_publish_eligible) {
@@ -1294,7 +1410,7 @@ private:
         if (locked_.result_directory.success &&
             locked_.result_directory.path == saved.case_directory) {
             const bool success = result.solver_success && result.validation_passed &&
-                                 (cooperative || result.execution_publish_eligible);
+                                 result.execution_publish_eligible;
             case_manager_->writeRunStatus(locked_.result_directory, "solver", true,
                                           success, result.reason, error);
         }

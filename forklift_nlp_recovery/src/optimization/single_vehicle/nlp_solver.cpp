@@ -467,12 +467,16 @@ NlpSolveResult NlpSolver::solve(const NlpOptimizationInput& input,
     }
 
     for (const SymbolicVehicle& vehicle : symbolic_vehicles) {
-        for (const StaticVehicleObstacle& obstacle : input.static_vehicles) {
+        for (auto obstacle : input.static_vehicles) {
             if (obstacle.length <= 0.0 || obstacle.width <= 0.0) {
                 result.reason = "static vehicle OBB geometry is invalid for V" +
                     std::to_string(obstacle.id);
                 return result;
             }
+            // Pad only the solver copy. Validate the full trajectory against
+            // the original obstacle and reject contact even below tolerance.
+            obstacle.width += 0.006;
+            obstacle.length += 0.006;
             for (size_t node = 0; node < nodes; ++node) {
                 addStaticObca(vehicle.state(casadi::Slice(), node),
                     vehicle.guess->nodes[node].rear_axle_pose, *vehicle.input,

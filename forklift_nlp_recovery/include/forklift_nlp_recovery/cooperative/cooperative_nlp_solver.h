@@ -11,8 +11,12 @@ public:
 
     NlpSolveResult solve(const NlpOptimizationInput& input,
                          const NlpInitialGuess& initial_guess) const;
+    NlpSolveResult connect(const NlpOptimizationInput& input,
+                           const NlpInitialGuess& initial_guess) const;
 
 private:
+    NlpSolveResult solveSegment(const NlpOptimizationInput& input,
+                                const NlpInitialGuess& initial_guess, bool connector) const;
     NlpSolverConfig config_;
     const CorridorBuilder& corridor_builder_;
 };

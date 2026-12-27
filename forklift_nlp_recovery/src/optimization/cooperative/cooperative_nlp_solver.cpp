@@ -88,8 +88,18 @@ CooperativeNlpSolver::CooperativeNlpSolver(
 
 NlpSolveResult CooperativeNlpSolver::solve(
     const NlpOptimizationInput& input, const NlpInitialGuess& initial_guess) const {
+    return solveSegment(input, initial_guess, false);
+}
+
+NlpSolveResult CooperativeNlpSolver::connect(
+    const NlpOptimizationInput& input, const NlpInitialGuess& initial_guess) const {
+    return solveSegment(input, initial_guess, true);
+}
+
+NlpSolveResult CooperativeNlpSolver::solveSegment(
+    const NlpOptimizationInput& input, const NlpInitialGuess& initial_guess, bool connector) const {
     NlpSolveResult result;
-    result.cooperative_soft_terminal = true;
+    result.cooperative_soft_terminal = !connector;
     result.task_path_rejoin_eligible = false;
     result.terminal_position_weight = config_.terminal_position_weight;
     result.terminal_heading_weight = config_.terminal_heading_weight;
@@ -118,7 +128,7 @@ NlpSolveResult CooperativeNlpSolver::solve(
                                                   vehicle.parameters.rear_axle_to_center);
         if (!participant_ids.insert(vehicle.id).second || !vehicle.stc_valid ||
             !vehicle.terminal_valid || vehicle.initial_state_corrected ||
-            !inside(start_center, vehicle.safe_stc) ||
+            !inside(start_center, vehicle.safe_stc, connector ? 1e-7 : 1e-9) ||
             !inside(terminal_center, vehicle.safe_stc)) {
             result.reason = "fixed cooperative start/terminal is outside safe_stc or requires correction for V" +
                             std::to_string(vehicle.id);
@@ -202,6 +212,13 @@ NlpSolveResult CooperativeNlpSolver::solve(
             }
             if (node + 1 == nodes) {
                 lower_bounds[base + 3] = upper_bounds[base + 3] = 0.0;
+                // Only the separate connection manoeuvre must meet the
+                // original path exactly. The first solve retains its penalty.
+                if (connector) {
+                    lower_bounds[base] = upper_bounds[base] = vehicle.terminal.pose.x;
+                    lower_bounds[base + 1] = upper_bounds[base + 1] = vehicle.terminal.pose.y;
+                    lower_bounds[base + 2] = upper_bounds[base + 2] = terminal_heading;
+                }
             }
         }
         for (size_t interval = 0; interval + 1 < nodes; ++interval) {
@@ -271,7 +288,11 @@ NlpSolveResult CooperativeNlpSolver::solve(
                              const VehicleParameters& second, int first_id,
                              int second_id, size_t node, const std::string& sample,
                              NlpConstraintCategory category) {
-        addDynamicObca(first_state, second_state, first_pose, second_pose, first, second,
+        // Reserve 6 mm on each side of a moving vehicle for between-node motion.
+        VehicleParameters envelope = first;
+        envelope.width += 0.012;
+        envelope.length += 0.012;
+        addDynamicObca(first_state, second_state, first_pose, second_pose, envelope, second,
             first_id, second_id, node, sample, category, variables, initial_values,
             lower_bounds, upper_bounds, variable_metadata, constraints.expressions,
             constraints.lower, constraints.upper, constraints.metadata);

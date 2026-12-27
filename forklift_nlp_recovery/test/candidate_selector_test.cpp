@@ -87,8 +87,20 @@ TEST(CandidateSelectorTest, ExcludesAnyObbIntersectingRow2Bridge) {
     EXPECT_NEAR(escape->escape_pose.yaw, escape->frozen_pose.yaw, 1e-9);
     EXPECT_NEAR(escape->escape_pose.x, escape->frozen_pose.x, 1e-9);
     EXPECT_FALSE(escape->eligible);
-    EXPECT_NE(escape->reason.find("no effective positive spatial gain"),
-              std::string::npos);
+    EXPECT_NE(escape->reason.find("rejoin terminal construction failed"), std::string::npos);
+    // With the exit inside the test corridor, exercise the subsequent gain
+    // check independently. The second vehicle is in an unrelated aisle.
+    corridor_config.stc_inset_reduction = 0.05;
+    fnr::CorridorBuilder wider(map, forklift_map.shelf_blocks(), corridor_config);
+    fnr::OptimizationInputBuilder wider_input(wider, parameters(map, wider));
+    fnr::CandidateSelector gain_selector(map, forklift_map.shelf_blocks(), {}, wider_input);
+    const auto gain = gain_selector.evaluateBridgeEscapes(snapshot, {1, 2});
+    const auto no_gain = std::find_if(gain.ranked.begin(), gain.ranked.end(),
+        [](const auto& value) { return value.vehicle_id == 1; });
+    ASSERT_NE(no_gain, gain.ranked.end());
+    EXPECT_FALSE(no_gain->eligible);
+    EXPECT_NE(no_gain->reason.find("no effective positive spatial gain"), std::string::npos)
+        << no_gain->reason;
 
     sandbox_msgs::RecoverySnapshot blocked = snapshot;
     blocked.vehicles.push_back(vehicle(3, {1.25, 2.25, M_PI * 0.5},

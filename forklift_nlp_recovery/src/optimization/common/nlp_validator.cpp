@@ -116,7 +116,8 @@ NlpSolutionValidation validateSolution(const NlpOptimizationInput& input,
         return validation;
     }
     const double dt = result.total_time / static_cast<double>(result.node_count - 1);
-    const size_t substeps = std::max<size_t>(1, config.validation_substeps);
+    const size_t substeps = std::max(config.validation_substeps,
+                                     static_cast<size_t>(std::ceil(dt / 0.005)));
     const bool cooperative = input.vehicles.size() == 3;
     std::vector<std::vector<NumericState>> samples(result.vehicles.size());
     for (size_t index = 0; index < result.vehicles.size(); ++index) {
@@ -257,6 +258,22 @@ NlpSolutionValidation validateSolution(const NlpOptimizationInput& input,
         }
     }
 
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const auto& params = input.vehicles[i].parameters;
+        for (const auto& state : samples[i]) {
+            const auto box = vehicleObb({state.x, state.y, state.yaw},
+                                       params.length, params.width, params.rear_axle_to_center);
+            const double dx = projectionRadius(box, {1, 0}), dy = projectionRadius(box, {0, 1});
+            if (box.center.x < dx || box.center.x + dx > corridor_builder.fieldWidth() ||
+                box.center.y < dy || box.center.y + dy > corridor_builder.fieldHeight())
+                ++validation.static_map_violation_samples;
+            for (const auto& shelf : corridor_builder.originalShelves()) {
+                const Obb fixed{{(shelf.min_x + shelf.max_x) / 2, (shelf.min_y + shelf.max_y) / 2},
+                                {1, 0}, {0, 1}, shelf.width() / 2, shelf.height() / 2};
+                if (obbSatSeparationMargin(box, fixed) <= 0) ++validation.static_map_violation_samples;
+            }
+        }
+    }
     for (size_t first = 0; first < samples.size(); ++first) {
         for (size_t second = first + 1; second < samples.size(); ++second) {
             if (samples[first].size() != samples[second].size()) {
@@ -284,7 +301,7 @@ NlpSolutionValidation validateSolution(const NlpOptimizationInput& input,
                     validation.minimum_participant_separation_time =
                         static_cast<double>(sample) * dt / static_cast<double>(substeps);
                 }
-                if (margin < -config.validation_tolerance) {
+                if (margin <= 0.0) {
                     ++validation.participant_obb_collision_samples;
                 }
             }
@@ -308,7 +325,7 @@ NlpSolutionValidation validateSolution(const NlpOptimizationInput& input,
                 const double margin = obbSatSeparationMargin(moving_box, static_box);
                 validation.minimum_static_obb_separation_margin = std::min(
                     validation.minimum_static_obb_separation_margin, margin);
-                if (margin < -config.validation_tolerance) ++validation.static_obb_collision_samples;
+                if (margin <= 0.0) ++validation.static_obb_collision_samples;
             }
         }
     }
@@ -319,7 +336,7 @@ NlpSolutionValidation validateSolution(const NlpOptimizationInput& input,
         validation.minimum_static_obb_separation_margin = 0.0;
     }
     const double tolerance = config.validation_tolerance;
-    const bool terminal_hard_constraints_passed = cooperative ?
+    const bool terminal_hard_constraints_passed = result.cooperative_soft_terminal ?
         validation.max_terminal_speed_error <= tolerance :
         validation.max_terminal_error <= tolerance;
     validation.passed = validation.max_start_error <= tolerance &&
