@@ -16,7 +16,7 @@ struct RoughWp {
     WpType  type;
 };
 
-// Full path = ordered waypoints; only the terminal parking segment may be reverse.
+// Each waypoint after the first labels the gear of its incoming segment.
 // 因此一条完整的参考路径，由容器中一系列路径点结构体组成(注意！这里只是纯几何路径，不带有时间戳的轨迹！)
 using RoughPath = std::vector<RoughWp>;
 
@@ -73,6 +73,8 @@ public:
                                const Slot& tgt, PathGenerationInfo* info) const;
 
 private:
+    RoughPath generateA1LaneRoute(const Slot& a1, const Slot& b, bool outbound,
+                                  PathGenerationInfo* info) const;
     RoughPath generateRouteCommon(const Slot& src, const Slot& tgt,
                                   PathGenerationInfo* info) const;
     RoughPath generateRouteA1ToB(const Slot& src, const Slot& tgt,

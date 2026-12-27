@@ -98,6 +98,11 @@ public:
                                 const std::vector<VehicleAgent>& all,
                                 double& out_len) const;
 
+    TaskRejectReason validatePath(const RoughPath& path,
+                                  const PathGenerationInfo& info,
+                                  const Slot& src,
+                                  const Slot& target) const;
+
 private:
     TaskPlanCache makeTaskPlan(int src_id, int target_id) const;
     TaskPlanCache makeA1CycleTaskPlan(int src_id, int target_id) const;
@@ -108,10 +113,6 @@ private:
     void buildA1LegCacheFromGenerator() const;
     Slot makeA1DepotSlot() const;
     RoughPath concatPaths(const RoughPath& first, const RoughPath& second) const;
-    TaskRejectReason validatePath(const RoughPath& path,
-                                  const PathGenerationInfo& info,
-                                  const Slot& src,
-                                  const Slot& target) const;
     TaskRejectReason validatePose(const RoughWp& pose, const Slot& src,
                                   const Slot& target) const;
 

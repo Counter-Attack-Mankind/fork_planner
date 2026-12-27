@@ -29,7 +29,7 @@ double curvature_at(double s, double total_len, double ramp_len,
 //   rate_ramp_len : 曲率斜升段长度（转向速率限制决定）
 //   ds            : 采样步长
 ClothoidTurn build_clothoid_turn(double signed_angle, double max_curvature,
-                                 double rate_ramp_len, double ds);
+                                 double rate_ramp_len, double ds, bool integrate_ramps = false);
 
 // 自适应版：在切线长不超过 max_tangent 的约束下，二分搜索最大可行 ramp_len。
 ClothoidTurn fit_clothoid_turn(double signed_angle, double max_curvature,

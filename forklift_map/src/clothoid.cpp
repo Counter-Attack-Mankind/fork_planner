@@ -23,7 +23,7 @@ double curvature_at(double s, double /*total_len*/, double ramp_len,
 }
 
 ClothoidTurn build_clothoid_turn(double signed_angle, double max_curvature,
-                                 double rate_ramp_len, double ds) {
+                                 double rate_ramp_len, double ds, bool integrate_ramps) {
     ClothoidTurn curve;
     const double turn = std::abs(signed_angle);
     const double sign = (signed_angle >= 0.0) ? 1.0 : -1.0;
@@ -53,9 +53,22 @@ ClothoidTurn build_clothoid_turn(double signed_angle, double max_curvature,
     for (int i = 0; i < steps; ++i) {
         const double s_mid = (i + 0.5) * step;
         const double k = sign * curvature_at(s_mid, total_len, ramp_len, hold_len, peak_k);
-        heading += k * step;
-        p.x += std::cos(heading) * step;
-        p.y += std::sin(heading) * step;
+        double direction = heading + k * step;
+        if (integrate_ramps) {
+            // Integrate the linear curvature ramps exactly, including cells
+            // straddling the constant-curvature section. Use the chord bearing.
+            const double s = (i + 1) * step;
+            const double left = total_len - s;
+            const double angle = s < ramp_len ? 0.5 * peak_k * s * s / ramp_len :
+                                 left < ramp_len ? turn - 0.5 * peak_k * left * left / ramp_len :
+                                 peak_k * (s - 0.5 * ramp_len);
+            direction = 0.5 * (heading + sign * angle);
+            heading = sign * angle;
+        } else {
+            heading = direction;
+        }
+        p.x += std::cos(direction) * step;
+        p.y += std::sin(direction) * step;
         curve.pts.push_back(p);
         curve.headings.push_back(heading);
     }

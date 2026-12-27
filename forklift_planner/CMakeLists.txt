@@ -39,6 +39,7 @@ set(PATH_GENERATOR_SOURCES
   src/path_generator_internal.cpp
   src/path_generator_route.cpp
   src/path_generator_routes/path_generator_route_dispatch.cpp
+  src/path_generator_routes/a1_lane_route.cpp
   src/path_generator_routes/a1_to_b/path_generator_route.cpp
   src/path_generator_routes/b_to_a1/path_generator_route.cpp
   src/path_generator_routes/a2_to_b/path_generator_route.cpp
@@ -116,6 +117,8 @@ add_executable(path_curvature_audit
   ${PATH_GENERATOR_SOURCES}
   src/multi_vehicle/footprint.cpp
   src/multi_vehicle/multi_vehicle_config.cpp
+  src/multi_vehicle/path_track.cpp
+  src/multi_vehicle/task_allocator.cpp
   src/path_generator_routes/path_curvature_audit.cpp
 )
 add_dependencies(path_curvature_audit ${catkin_EXPORTED_TARGETS})

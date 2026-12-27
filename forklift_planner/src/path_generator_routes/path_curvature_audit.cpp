@@ -20,7 +20,7 @@
 
 #include "forklift_map/forklift_map.h"
 #include "forklift_map/map_param.h"
-#include "forklift_planner/multi_vehicle/footprint.h"
+#include "forklift_planner/multi_vehicle/task_allocator.h"
 #include "forklift_planner/multi_vehicle/multi_vehicle_config.h"
 #include "forklift_planner/path_generator.h"
 #include "forklift_planner/planner_param.h"
@@ -28,15 +28,9 @@
 namespace {
 
 using forklift_planner::multi_vehicle::MultiVehicleConfig;
-using forklift_planner::multi_vehicle::footprintInsideField;
+using forklift_planner::multi_vehicle::TaskAllocator;
 
 constexpr double kEpsilon = 1e-8;
-
-double normAngle(double angle) {
-  while (angle > M_PI) angle -= 2.0 * M_PI;
-  while (angle <= -M_PI) angle += 2.0 * M_PI;
-  return angle;
-}
 
 const char* wpTypeName(WpType type) {
   return type == WpType::REVERSE ? "REVERSE" : "FORWARD";
@@ -116,89 +110,8 @@ CatalogSelection readCatalogSelection(const std::string& path,
                         std::inserter(result.slots, result.slots.end()));
   result.usable = result.format == "forklift_a1_cycle_path_catalog_v1" &&
                   result.declared_slot_count == expected_slot_count &&
-                  !result.slots.empty();
+                  result.slots.size() == static_cast<size_t>(expected_slot_count);
   return result;
-}
-
-Slot makeA1Slot(const MultiVehicleConfig& config) {
-  Slot a1;
-  a1.id = 101;
-  a1.row_id = 0;
-  a1.col = -1;
-  a1.cx = config.a1_pickup_center_x;
-  a1.cy = config.a1_pickup_center_y;
-  a1.pre_dock_x = config.a1_pre_dock_x;
-  a1.pre_dock_y = config.a1_pre_dock_y;
-  a1.dock_theta = config.a1_pickup_theta;
-  return a1;
-}
-
-RoughWp interpolatePose(const RoughWp& a, const RoughWp& b, double ratio) {
-  RoughWp result;
-  result.x = a.x + (b.x - a.x) * ratio;
-  result.y = a.y + (b.y - a.y) * ratio;
-  result.theta = normAngle(a.theta + normAngle(b.theta - a.theta) * ratio);
-  result.type = ratio < 0.5 ? a.type : b.type;
-  return result;
-}
-
-// This is the currently active, read-only subset of TaskAllocator::validatePath:
-// empty path, optional arc rejection, kink rejection, and footprint boundary.
-// Shelf rejection is intentionally refused below if enabled, because its slot
-// sweep exemption is private to TaskAllocator and must not be approximated here.
-std::string validateGeneratedPath(const RoughPath& path,
-                                  const PathGenerationInfo& info,
-                                  const MapParam& map_param,
-                                  const MultiVehicleConfig& config) {
-  if (path.size() < 2) return "EMPTY_PATH";
-  if (config.reject_curvature_discontinuity && info.used_arc_fallback) {
-    return "CURVATURE_DISCONTINUITY";
-  }
-  if (config.reject_path_kinks) {
-    bool have_previous = false;
-    double previous_dx = 0.0, previous_dy = 0.0, previous_length = 0.0;
-    WpType previous_type = path.front().type;
-    for (std::size_t i = 0; i + 1 < path.size(); ++i) {
-      const double dx = path[i + 1].x - path[i].x;
-      const double dy = path[i + 1].y - path[i].y;
-      const double length = std::hypot(dx, dy);
-      if (length < 1e-4) continue;
-      const WpType type = path[i + 1].type;
-      if (have_previous) {
-        double cosine = (previous_dx * dx + previous_dy * dy) /
-                        (previous_length * length);
-        cosine = std::max(-1.0, std::min(1.0, cosine));
-        const double angle = std::acos(cosine);
-        const bool legal_cusp = previous_type != type &&
-                                angle >= config.kink_cusp_angle;
-        if (angle > config.kink_min_angle && !legal_cusp) return "KINK";
-      }
-      previous_dx = dx;
-      previous_dy = dy;
-      previous_length = length;
-      previous_type = type;
-      have_previous = true;
-    }
-  }
-  if (config.reject_boundary_violations) {
-    const double check_ds = std::max(0.005, config.path_validation_step);
-    for (std::size_t i = 0; i + 1 < path.size(); ++i) {
-      const double length = std::hypot(path[i + 1].x - path[i].x,
-                                       path[i + 1].y - path[i].y);
-      const int count = std::max(1, static_cast<int>(std::ceil(length / check_ds)));
-      for (int sample = 0; sample < count; ++sample) {
-        const double ratio = static_cast<double>(sample) / count;
-        if (!footprintInsideField(interpolatePose(path[i], path[i + 1], ratio),
-                                  map_param, 0.0)) {
-          return "FOOTPRINT_OUT_OF_BOUNDS";
-        }
-      }
-    }
-    if (!footprintInsideField(path.back(), map_param, 0.0)) {
-      return "FOOTPRINT_OUT_OF_BOUNDS";
-    }
-  }
-  return "NONE";
 }
 
 struct LayerRange {
@@ -672,13 +585,10 @@ int main(int argc, char** argv) {
     const MapParam map_param = MapParam::fromROSParam(nh);
     const PlannerParam planner_param = PlannerParam::fromROSParam(nh);
     MultiVehicleConfig config = MultiVehicleConfig::fromROSParam(nh);
-    if (config.reject_shelf_collisions) {
-      throw std::runtime_error(
-          "reject_shelf_collisions=true cannot be audited without duplicating "
-          "TaskAllocator's private slot-sweep exemption");
-    }
     const ForkliftMap map(map_param);
-    const Slot a1 = makeA1Slot(config);
+    PathGenerator generator(map_param, planner_param);
+    TaskAllocator allocator(map_param, planner_param, config, map, generator);
+    const Slot a1 = allocator.a1PickupSlot();
     PathGenerator b_to_a1(map_param, planner_param,
                           PathGeneratorRouteMode::B_TO_A1);
     PathGenerator a1_to_b(map_param, planner_param,
@@ -721,29 +631,28 @@ int main(int argc, char** argv) {
                                    ros::console::levels::Error);
     ros::console::notifyLoggerLevelsChanged();
     for (const Slot& slot : map.slots()) {
-      if (catalog.usable && catalog.slots.count(slot.id) == 0) continue;
       PathGenerationInfo to_info;
       RoughPath to_path = b_to_a1.generate(slot, a1, &to_info);
-      const std::string to_reject = validateGeneratedPath(
-          to_path, to_info, map_param, config);
-      if (to_reject == "NONE") {
+      const auto to_reject = allocator.validatePath(to_path, to_info, slot, a1);
+      if (to_reject == forklift_planner::multi_vehicle::TaskRejectReason::NONE) {
         routes.push_back(auditRoute("B_TO_A1", slot, std::move(to_path),
                                    std::move(to_info), map_param, a1,
                                    kappa_limit, reference_rate, a1_near_radius));
       } else {
-        ++rejected["B_TO_A1_" + to_reject];
+        ++rejected["B_TO_A1_" + std::string(allocator.rejectReasonName(to_reject))];
+        std::cerr << "B" << slot.id << " to A1: " << allocator.rejectReasonName(to_reject) << std::endl;
       }
 
       PathGenerationInfo from_info;
       RoughPath from_path = a1_to_b.generate(a1, slot, &from_info);
-      const std::string from_reject = validateGeneratedPath(
-          from_path, from_info, map_param, config);
-      if (from_reject == "NONE") {
+      const auto from_reject = allocator.validatePath(from_path, from_info, a1, slot);
+      if (from_reject == forklift_planner::multi_vehicle::TaskRejectReason::NONE) {
         routes.push_back(auditRoute("A1_TO_B", slot, std::move(from_path),
                                    std::move(from_info), map_param, a1,
                                    kappa_limit, reference_rate, a1_near_radius));
       } else {
-        ++rejected["A1_TO_B_" + from_reject];
+        ++rejected["A1_TO_B_" + std::string(allocator.rejectReasonName(from_reject))];
+        std::cerr << "B" << slot.id << " from A1: " << allocator.rejectReasonName(from_reject) << std::endl;
       }
     }
     ros::console::set_logger_level(ROSCONSOLE_DEFAULT_NAME,
@@ -777,7 +686,7 @@ int main(int argc, char** argv) {
     printFlaggedSlots(routes, "A1_TO_B", false);
     std::cout << "\nOutputs:\n  " << yaml_path << "\n  " << b_csv
               << "\n  " << a_csv << '\n';
-    return 0;
+    return rejected.empty() ? 0 : 2;
   } catch (const std::exception& error) {
     ROS_ERROR("Path curvature audit failed: %s", error.what());
     return 1;

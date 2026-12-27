@@ -27,7 +27,7 @@ constexpr const char* kA1CatalogFormat =
 // Reject routes sampled for a different vehicle, shelf layout or steering limit.
 std::string catalogGeometry(const MapParam& p, const PlannerParam& planner) {
     std::ostringstream os;
-    os << std::setprecision(17) << "geometry: " << planner.turn_model << ' ' << planner.terminal_docking_mode;
+    os << std::setprecision(17) << "geometry: lane2 " << planner.turn_model << ' ' << planner.terminal_docking_mode;
     for (double value : {p.vehicle_length, p.vehicle_width, p.rear_hang, p.wheel_base,
                          p.max_steer_angle, p.max_steer_rate, p.turn_speed, p.path_resolution,
                          p.field_width, p.field_height, p.bottom_shelf_depth, p.corridor_height,
@@ -48,6 +48,35 @@ std::string slotLabel(const ForkliftMap& map, int id) {
     return "slot " + std::to_string(s.id) +
            " row=" + std::to_string(s.row_id) +
            " col=" + std::to_string(s.col);
+}
+
+// Only the assigned B bay is traversable. Its side limits are the midpoints
+// to adjacent bays; the back half of a double shelf remains solid.
+std::vector<OBB> a1Obstacles(const ForkliftMap& map, const Slot& bay) {
+    std::vector<OBB> obstacles;
+    auto add = [&](double x0, double x1, double y0, double y1) {
+        if (x1 > x0 && y1 > y0)
+            obstacles.push_back({(x0 + x1) / 2, (y0 + y1) / 2, 0, (x1 - x0) / 2, (y1 - y0) / 2});
+    };
+    for (const auto& shelf : map.shelf_blocks()) {
+        if (bay.cx < shelf.x || bay.cx > shelf.x_max() || bay.cy < shelf.y || bay.cy > shelf.y_max()) {
+            add(shelf.x, shelf.x_max(), shelf.y, shelf.y_max());
+            continue;
+        }
+        double left = shelf.x, right = shelf.x_max();
+        for (const auto& slot : map.slots()) {
+            if (slot.row_id != bay.row_id || slot.cx < shelf.x || slot.cx > shelf.x_max()) continue;
+            if (slot.cx < bay.cx) left = std::max(left, (slot.cx + bay.cx) / 2);
+            if (slot.cx > bay.cx) right = std::min(right, (slot.cx + bay.cx) / 2);
+        }
+        add(shelf.x, left, shelf.y, shelf.y_max());
+        add(right, shelf.x_max(), shelf.y, shelf.y_max());
+        if (shelf.is_double_row) {
+            if (bay.cy > shelf.cy()) add(left, right, shelf.y, shelf.cy());
+            else add(left, right, shelf.cy(), shelf.y_max());
+        }
+    }
+    return obstacles;
 }
 
 std::string trim(const std::string& s) {
@@ -206,8 +235,30 @@ TaskRejectReason TaskAllocator::validatePath(const RoughPath& path,
     if (path.size() < 2) {
         return TaskRejectReason::EMPTY_PATH;
     }
-    if (cfg_.reject_curvature_discontinuity && info.used_arc_fallback) {
+    const bool a1 = src.id == 101 || target.id == 101;
+    if ((a1 || cfg_.reject_curvature_discontinuity) && info.used_arc_fallback) {
         return TaskRejectReason::CURVATURE_DISCONTINUITY;
+    }
+    if (a1) {
+        const auto atDock = [&](const RoughWp& pose, const Slot& dock) {
+            const auto center = bodyCenterPose(pose, mp_);
+            return std::hypot(center.x - dock.cx, center.y - dock.cy) < 1e-6 &&
+                   std::abs(normAngle(center.theta - dock.dock_theta)) < 1e-6;
+        };
+        if (!atDock(path.front(), src) || !atDock(path.back(), target)) return TaskRejectReason::KINK;
+        for (size_t i = 1; i < path.size(); ++i) {
+            const auto& a = path[i - 1];
+            const auto& b = path[i];
+            const double ds = std::hypot(b.x - a.x, b.y - a.y);
+            const double yaw = normAngle(b.theta - a.theta);
+            if (!(ds > 1e-8 && ds <= mp_.path_resolution + 1e-8 &&
+                  std::abs(yaw) <= mp_.turn_max_curvature() * ds + 1e-9))
+                return TaskRejectReason::CURVATURE_DISCONTINUITY;
+            const double bearing = std::atan2(b.y - a.y, b.x - a.x);
+            const double gear = b.type == WpType::REVERSE ? kPi : 0.0;
+            if (std::abs(normAngle(bearing - a.theta - 0.5 * yaw - gear)) > 1e-5)
+                return TaskRejectReason::KINK;
+        }
     }
 
     if (cfg_.reject_path_kinks) {
@@ -252,7 +303,19 @@ TaskRejectReason TaskAllocator::validatePath(const RoughPath& path,
         }
     }
 
-    const double check_ds = std::max(0.005, cfg_.path_validation_step);
+    const auto obstacles = a1 ? a1Obstacles(map_, src.id == 101 ? target : src) : std::vector<OBB>{};
+    const double check_ds = a1 ? 0.002 : std::max(0.005, cfg_.path_validation_step);
+    auto checkPose = [&](const RoughWp& pose) {
+        if (!a1) return validatePose(pose, src, target);
+        for (const auto& c : footprintCorners(pose, mp_)) {
+            if (c.x < 0 || c.x > mp_.field_width || c.y < 0 || c.y > mp_.field_height)
+                return TaskRejectReason::FOOTPRINT_OUT_OF_BOUNDS;
+        }
+        const auto body = makeBody(pose, mp_, 0.0);
+        for (const auto& shelf : obstacles)
+            if (overlaps(body, shelf)) return TaskRejectReason::SHELF_COLLISION;
+        return TaskRejectReason::NONE;
+    };
     for (size_t i = 0; i + 1 < path.size(); ++i) {
         const double seg_len = std::hypot(path[i + 1].x - path[i].x,
                                           path[i + 1].y - path[i].y);
@@ -261,13 +324,11 @@ TaskRejectReason TaskAllocator::validatePath(const RoughPath& path,
         for (int k = 0; k < steps; ++k) {
             const double ratio =
                 static_cast<double>(k) / static_cast<double>(steps);
-            const TaskRejectReason reason =
-                validatePose(interpolatePose(path[i], path[i + 1], ratio),
-                             src, target);
+            const auto reason = checkPose(interpolatePose(path[i], path[i + 1], ratio));
             if (reason != TaskRejectReason::NONE) return reason;
         }
     }
-    return validatePose(path.back(), src, target);
+    return checkPose(path.back());
 }
 
 TaskRejectReason TaskAllocator::validatePose(const RoughWp& pose,
@@ -501,6 +562,10 @@ bool TaskAllocator::loadA1LegCacheFromFile() const {
             validatePath(a1_to_b[id].path, a1_to_b[id].info, a1, slot);
         a1_to_b[id].valid =
             a1_to_b[id].reject_reason == TaskRejectReason::NONE;
+        if (!a1_to_b[id].valid || !b_to_a1[id].valid) {
+            ROS_WARN("[multi_patrol] Invalid A1 catalog leg at B%d, regenerating both directions", id);
+            return false;
+        }
         if (b_to_a1[id].valid) {
             ++to_a1_ok;
             if (b_to_a1[id].info.used_arc_fallback) ++to_a1_arc;
