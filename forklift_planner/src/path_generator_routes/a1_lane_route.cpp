@@ -82,29 +82,26 @@ struct LaneBuilder {
         // painted lane. A1 itself sits in the wider opening between shelves.
         const double margin = mp.vehicle_width / 2 + 0.040;
         const bool edge = std::min(slot.cx, mp.field_width - slot.cx) < mp.vehicle_width / 2 + 0.04;
-        const bool outside_top = edge && corridor == 1 && north > 0;
-        const double y = depot || outside_top ? lane_y : north > 0 ? corridor_min_y(mp, corridor) + margin
+        const bool direct = edge && corridor == 1 && north > 0;
+        const double y = depot || direct ? lane_y : north > 0 ? corridor_min_y(mp, corridor) + margin
                                                      : corridor_max_y(mp, corridor) - margin;
         RoughPath path{{slot.cx, slot.cy - north * mp.rear_axle_to_center,
                         slot.dock_theta, WpType::REVERSE}};
-        const auto turn = bend(-north * heading * kPi / 2, depot ? 0.24 : outside_top ? 0.31 : 0.075);
+        // A gentler initial curvature ramp keeps the outer nose inside
+        // the field without a separate offset manoeuvre in the bay.
+        const double ramp = depot ? 0.24 : direct ? 0.31 : edge ? 0.28 : 0.15;
+        const auto turn = bend(-north * heading * kPi / 2, ramp);
         const double begin = y + north * turn.t_in;
         if ((path.back().y - begin) * north <= 0) feasible = false;
-        // The nose swings towards the field boundary in the outside bays.
-        // Offset the rear axle inside the opening before starting that turn.
-        if (edge && !outside_top) {
-            shift(path, north * heading * 0.010, -1, 0.025);
-            if ((path.back().y - begin) * north < 0) feasible = false;
-        }
         line(path, path.back().x, begin, true);
-        if (!depot && !outside_top && corridor == 1) {
+        if (!depot && !direct) {
             // Continue the bay turn past the horizontal tangent, then
             // unwind directly onto the lane without a separate S shift.
             const int sign = -north * heading;
             double lo = 0.0, hi = kPi / 2;
             for (int i = 0; i < 32; ++i) {
                 const double angle = (lo + hi) / 2;
-                const auto first = bend(kPi / 2 + angle, 0.075);
+                const auto first = bend(kPi / 2 + angle, ramp);
                 const auto last = bend(-angle, 0.24);
                 if (first.pts.empty() || last.pts.empty()) { feasible = false; return path; }
                 const double depth = first.pts.back().x - std::sin(angle) * last.pts.back().x -
@@ -112,7 +109,7 @@ struct LaneBuilder {
                 if (depth > north * (begin - lane_y)) lo = angle;
                 else hi = angle;
             }
-            append(path, bend(sign * (kPi / 2 + hi), 0.075), -1);
+            append(path, bend(sign * (kPi / 2 + hi), ramp), -1);
             append(path, bend(-sign * hi, 0.24), -1, true);
             return path;
         }

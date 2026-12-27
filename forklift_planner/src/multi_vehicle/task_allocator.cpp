@@ -27,7 +27,7 @@ constexpr const char* kA1CatalogFormat =
 // Reject routes sampled for a different vehicle, shelf layout or steering limit.
 std::string catalogGeometry(const MapParam& p, const PlannerParam& planner) {
     std::ostringstream os;
-    os << std::setprecision(17) << "geometry: lane7 " << planner.turn_model << ' ' << planner.terminal_docking_mode;
+    os << std::setprecision(17) << "geometry: lane9 " << planner.turn_model << ' ' << planner.terminal_docking_mode;
     for (double value : {p.vehicle_length, p.vehicle_width, p.rear_hang, p.wheel_base,
                          p.max_steer_angle, p.max_steer_rate, p.turn_speed, p.path_resolution,
                          p.field_width, p.field_height, p.bottom_shelf_depth, p.corridor_height,
