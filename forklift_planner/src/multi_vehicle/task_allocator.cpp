@@ -24,6 +24,19 @@ constexpr double kPi = M_PI;
 constexpr const char* kA1CatalogFormat =
     "forklift_a1_cycle_path_catalog_v1";
 
+// Reject routes sampled for a different vehicle, shelf layout or steering limit.
+std::string catalogGeometry(const MapParam& p, const PlannerParam& planner) {
+    std::ostringstream os;
+    os << std::setprecision(17) << "geometry: " << planner.turn_model << ' ' << planner.terminal_docking_mode;
+    for (double value : {p.vehicle_length, p.vehicle_width, p.rear_hang, p.wheel_base,
+                         p.max_steer_angle, p.max_steer_rate, p.turn_speed, p.path_resolution,
+                         p.field_width, p.field_height, p.bottom_shelf_depth, p.corridor_height,
+                         p.shelf_row_depth, p.row2_left_width, p.row2_gap, p.row1_left_aisle,
+                         p.row1_shelf_width, p.row1_mini_shelf, p.row3_left_shelf,
+                         p.row3_center_aisle, p.tb_shelf_width, p.pre_dock_clearance}) os << ' ' << value;
+    return os.str();
+}
+
 double normAngle(double a) {
     while (a > kPi) a -= 2.0 * kPi;
     while (a <= -kPi) a += 2.0 * kPi;
@@ -358,6 +371,7 @@ bool TaskAllocator::loadA1LegCacheFromFile() const {
     std::vector<DepotLegCache> a1_to_b(n);
     std::vector<DepotLegCache>* current_section = nullptr;
     bool format_ok = false;
+    bool geometry_ok = false;
     bool slot_count_ok = false;
     bool a1_ok = false;
     int current_leg = -1;
@@ -372,6 +386,10 @@ bool TaskAllocator::loadA1LegCacheFromFile() const {
 
         if (startsWith(line, "format:")) {
             format_ok = trim(line.substr(7)) == kA1CatalogFormat;
+            continue;
+        }
+        if (startsWith(line, "geometry:")) {
+            geometry_ok = line == catalogGeometry(mp_, pp_);
             continue;
         }
         if (startsWith(line, "slot_count:")) {
@@ -449,6 +467,11 @@ bool TaskAllocator::loadA1LegCacheFromFile() const {
         }
     }
 
+    if (!geometry_ok) {
+        ROS_WARN("[multi_patrol] missing or stale geometry in %s; rebuilding A1 routes",
+                 cfg_.a1_cycle_catalog_file.c_str());
+        return false;
+    }
     if (!format_ok || !slot_count_ok || !a1_ok) {
         ROS_WARN("[multi_patrol] A1 leg catalog version/map mismatch: "
                  "format=%d slot_count=%d a1=%d file=%s",
@@ -510,6 +533,7 @@ bool TaskAllocator::saveA1LegCacheToFile() const {
     const Slot a1 = makeA1DepotSlot();
     out << std::setprecision(12);
     out << "format: " << kA1CatalogFormat << "\n";
+    out << catalogGeometry(mp_, pp_) << "\n";
     out << "slot_count: " << map_.slots().size() << "\n";
     out << "a1: " << a1.cx << ' ' << a1.cy << ' '
         << a1.pre_dock_x << ' ' << a1.pre_dock_y << ' '

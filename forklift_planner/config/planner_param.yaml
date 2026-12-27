@@ -2,10 +2,8 @@ forklift_planner:
   # 单车运动模型参数
   vehicle_speed:    0.20   # m/s，单车参考速度
   stop_duration:    2.0    # s，泊车点等待时间
-  wheel_base:       0.143  # m，轴距
-  max_steer_angle:  0.40   # rad，Planner 路径可行性边界
-  max_steer_rate:   0.25   # rad/s，最大转向角速度
-  path_resolution:  0.01   # m，路径采样间隔
+  # 规划几何、转角、转角速率和采样间隔统一读取 forklift_map/config/map_param.yaml。
+  wheel_base:       0.143  # 仅保留给未传入私有轴距的旧底盘标定入口，规划器不读取
 
   # 转弯/泊车路径模型
   # turn_model: "arc" 或 "clothoid"；clothoid 为曲率连续版本

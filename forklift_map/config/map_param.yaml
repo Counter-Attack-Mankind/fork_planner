@@ -28,6 +28,8 @@ forklift_map:
   # Vehicle / slot dimensions (slot = vehicle footprint)
   vehicle_length:  0.211   # Y 方向深度
   vehicle_width:   0.191   # X 方向宽度
+  rear_hang:       0.032   # m，后轴到车尾。后轴到车身中心由车长和该值推导
+  front_hang:      0.036   # m，前轴到车头
 
   # Vehicle steering kinematics —— 拐弯（曲率连续 clothoid）单一参数源
   # 规划器与地图/打印图的拐弯几何都从这里派生，保证一致

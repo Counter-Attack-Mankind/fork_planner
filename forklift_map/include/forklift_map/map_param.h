@@ -46,7 +46,7 @@ struct MapParam {
     // Vehicle steering kinematics —— 拐弯（曲率连续 clothoid）的单一参数源。
     // 规划器(path_generator)与地图(map_node)的拐弯几何都从这里派生，保证一致。
     double wheel_base      = 0.143;  // m   轴距
-    double max_steer_angle = 0.50;   // rad 最大前轮转角
+    double max_steer_angle = 0.40;   // rad，与 map_param.yaml 的规划上限一致
     double max_steer_rate  = 0.25;   // rad/s 最大转向角速度
     double turn_speed      = 0.20;   // m/s 用于计算曲率斜升段长度的代表车速
     double path_resolution = 0.01;   // m   曲线采样步长
