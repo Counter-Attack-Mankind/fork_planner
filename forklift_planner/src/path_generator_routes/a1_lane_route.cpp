@@ -81,22 +81,23 @@ struct LaneBuilder {
         // Clear the mouth before turning, then immediately merge onto the
         // painted lane. A1 itself sits in the wider opening between shelves.
         const double margin = mp.vehicle_width / 2 + 0.040;
+        const bool edge = std::min(slot.cx, mp.field_width - slot.cx) < mp.vehicle_width / 2 + 0.04;
         const double y = depot ? lane_y : north > 0 ? corridor_min_y(mp, corridor) + margin
                                                      : corridor_max_y(mp, corridor) - margin;
         RoughPath path{{slot.cx, slot.cy - north * mp.rear_axle_to_center,
                         slot.dock_theta, WpType::REVERSE}};
-        const auto turn = bend(-north * heading * kPi / 2, depot ? 0.10 : 0.075);
+        const auto turn = bend(-north * heading * kPi / 2, depot ? 0.24 : 0.075);
         const double begin = y + north * turn.t_in;
         if ((path.back().y - begin) * north <= 0) feasible = false;
         // The nose swings towards the field boundary in the outside bays.
         // Offset the rear axle inside the opening before starting that turn.
-        if (std::min(slot.cx, mp.field_width - slot.cx) < mp.vehicle_width / 2 + 0.04) {
+        if (edge) {
             shift(path, north * heading * 0.010, -1, 0.025);
             if ((path.back().y - begin) * north < 0) feasible = false;
         }
         line(path, path.back().x, begin, true);
         append(path, turn, -1);
-        shift(path, heading * (lane_y - path.back().y), -1, 0.105);
+        shift(path, heading * (lane_y - path.back().y), -1, 0.24);
         return path;
     }
 
@@ -128,8 +129,9 @@ RoughPath PathGenerator::generateA1LaneRoute(const Slot& a1, const Slot& b, bool
     LaneBuilder builder{mp_, info, std::min(mp_.path_resolution, 0.01)};
     const int corridor = corridor_id(b.row_id);
     const int side = b.cx < spine_x_ ? -1 : 1;
-    const int bypass = corridor == 2 ? (outbound ? -side : side) : (outbound ? -1 : 1);
-    const int a_heading = corridor == 1 ? side : outbound ? bypass : -bypass;
+    const int bypass = outbound ? -1 : 1;
+    const bool reverse_road = corridor == 2 && side < 0;
+    const int a_heading = corridor == 1 ? side : reverse_road ? 1 : -1;
     const double top = corridor_lane_y(mp_, 1, HDir::RIGHT);
     const double lower = corridor_lane_y(mp_, corridor, b.row_id == 3 ? HDir::LEFT : HDir::RIGHT);
     auto a_exit = builder.exit(a1, a_heading, top);
@@ -157,6 +159,12 @@ RoughPath PathGenerator::generateA1LaneRoute(const Slot& a1, const Slot& b, bool
         if (!outbound) {
             std::reverse(road.begin(), road.end());
             for (auto& wp : road) wp.theta = norm_angle(wp.theta + kPi);
+        }
+        if (reverse_road) {
+            for (auto& wp : road) {
+                wp.theta = norm_angle(wp.theta + kPi);
+                wp.type = WpType::REVERSE;
+            }
         }
         builder.join(route, road);
     }

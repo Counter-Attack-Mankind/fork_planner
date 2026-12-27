@@ -27,7 +27,7 @@ constexpr const char* kA1CatalogFormat =
 // Reject routes sampled for a different vehicle, shelf layout or steering limit.
 std::string catalogGeometry(const MapParam& p, const PlannerParam& planner) {
     std::ostringstream os;
-    os << std::setprecision(17) << "geometry: lane2 " << planner.turn_model << ' ' << planner.terminal_docking_mode;
+    os << std::setprecision(17) << "geometry: lane5 " << planner.turn_model << ' ' << planner.terminal_docking_mode;
     for (double value : {p.vehicle_length, p.vehicle_width, p.rear_hang, p.wheel_base,
                          p.max_steer_angle, p.max_steer_rate, p.turn_speed, p.path_resolution,
                          p.field_width, p.field_height, p.bottom_shelf_depth, p.corridor_height,
@@ -395,6 +395,8 @@ void TaskAllocator::buildA1LegCacheFromGenerator() const {
         if (to_a1.valid) {
             ++to_a1_ok;
             if (to_a1.info.used_arc_fallback) ++to_a1_arc;
+        } else {
+            ROS_ERROR("[PATH_FAILURE] leg=B_TO_A1 source=B%d reason=%s", id, rejectReasonName(to_a1.reject_reason));
         }
         b_to_a1_leg_cache_[id] = std::move(to_a1);
 
@@ -408,6 +410,8 @@ void TaskAllocator::buildA1LegCacheFromGenerator() const {
         if (from_a1.valid) {
             ++from_a1_ok;
             if (from_a1.info.used_arc_fallback) ++from_a1_arc;
+        } else {
+            ROS_ERROR("[PATH_FAILURE] leg=A1_TO_B target=B%d reason=%s", id, rejectReasonName(from_a1.reject_reason));
         }
         a1_to_b_leg_cache_[id] = std::move(from_a1);
     }
@@ -563,7 +567,8 @@ bool TaskAllocator::loadA1LegCacheFromFile() const {
         a1_to_b[id].valid =
             a1_to_b[id].reject_reason == TaskRejectReason::NONE;
         if (!a1_to_b[id].valid || !b_to_a1[id].valid) {
-            ROS_WARN("[multi_patrol] Invalid A1 catalog leg at B%d, regenerating both directions", id);
+            ROS_WARN("[PATH_FAILURE] B%d pickup=%s dropoff=%s retry=regenerate_catalog", id,
+                     rejectReasonName(b_to_a1[id].reject_reason), rejectReasonName(a1_to_b[id].reject_reason));
             return false;
         }
         if (b_to_a1[id].valid) {
@@ -1253,9 +1258,10 @@ bool TaskAllocator::getPickupLegTrack(int slot, PathTrack& out) const {
     return true;
 }
 
-// 禁用某指定库位
 bool TaskAllocator::dispatchTargetEnabled(int slot) const {
-    return slot >= 0 && slot < static_cast<int>(map_.slots().size()) && map_.slots().at(static_cast<size_t>(slot)).row_id != 1;
+    if (slot < 0 || slot >= static_cast<int>(map_.slots().size())) return false;
+    if (cfg_.use_a1_cycle && !cfg_.real_mode) return hasValidPickupLeg(slot);
+    return map_.slots().at(static_cast<size_t>(slot)).row_id != 1;
 }
 
 double TaskAllocator::slotDepartureClearS(const PathTrack& track,
@@ -1374,6 +1380,9 @@ bool TaskAllocator::tryPrepareFromA1(VehicleAgent& vehicle, int target,
     for (size_t i = 1; i < leg.path.size(); ++i) {
         cusp_s += std::hypot(leg.path[i].x - leg.path[i - 1].x,
                              leg.path[i].y - leg.path[i - 1].y);
+        // A continuous reverse exit can reach the next aisle without a cusp.
+        // End the A1 prefix once the entire body has left the top corridor.
+        if (!cfg_.real_mode && leg.path[i].y + mp_.body_front_ext() < mp_.y7()) break;
         if (leg.path[i - 1].type == WpType::REVERSE &&
             leg.path[i].type != WpType::REVERSE) {
             break;
@@ -1464,7 +1473,7 @@ bool TaskAllocator::prepareDropoffLeg(
         log_result(vehicle.pending_dropoff_slot, true);
         return true;
     }
-    if (prefer_no_arc && !cfg_.reject_curvature_discontinuity) {
+    if (target < 0 && prefer_no_arc && !cfg_.reject_curvature_discontinuity) {
         target = chooseExitTarget(false);
         if (target >= 0 && tryPrepareFromA1(vehicle, target, false)) {
             log_result(vehicle.pending_dropoff_slot, true);
@@ -1472,6 +1481,16 @@ bool TaskAllocator::prepareDropoffLeg(
         }
     }
     log_result(target, false);
+    // Try each remaining reservable destination once. Never redraw a failed
+    // candidate indefinitely or change the physical source of a pickup.
+    for (int id = 0; id < static_cast<int>(map_.slots().size()); ++id) {
+        if (id == target || id == vehicle.current_slot || !dispatchTargetEnabled(id) ||
+            slotReservedByOther(vehicle, all, id) || !hasValidOutbound(id) ||
+            !exitPlanAvailable(id, cfg_.reject_curvature_discontinuity)) continue;
+        const bool ok = tryPrepareFromA1(vehicle, id, cfg_.reject_curvature_discontinuity);
+        log_result(id, ok);
+        if (ok) return true;
+    }
     return false;
 }
 
