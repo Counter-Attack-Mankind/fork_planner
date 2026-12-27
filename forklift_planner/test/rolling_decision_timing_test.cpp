@@ -322,6 +322,26 @@ int main() {
         return fail("obsolete A1 reservation still overrode reused NOMINAL");
     }
 
+    // The northbound pickup must not creep into the eastbound parking
+    // sweep while reusing the preceding rolling decision.
+    RuleEngine spine_engine(map_param, config);
+    std::vector<VehicleAgent> spine{crossingVehicle(0, 1, true, 0.05), crossingVehicle(1, 1, false, 0.2)};
+    spine[0].mission_phase = MissionPhase::TO_A1;
+    spine[0].track.set({wp(1.25, 1.56, kHalfPi), wp(1.25, 3.25, kHalfPi)});
+    spine[0].path_s = 1.0;
+    spine[1].mission_phase = MissionPhase::TO_B;
+    spine[1].track.set({wp(0.25, 2.95, 0), wp(2.25, 2.95, 0)});
+    spine[1].path_s = 0.35;
+    for (auto& v : spine) v.track.setMotionLimits(map_param, config.lat_accel_max);
+    spine_engine.decide(spine, 0.1, 15.0, true);
+    if (spine[0].requested_action != VehicleAction::STOP || spine[0].reason != "passage_clearance" ||
+        spine[1].requested_action == VehicleAction::STOP) {
+        return fail("spine pickup entered the crossing or stopped both vehicles");
+    }
+    spine[1].path_s = 1.5;
+    spine_engine.decide(spine, 0.1, 15.0, true);
+    if (spine[0].requested_action == VehicleAction::STOP) return fail("spine still blocked after crossing cleared");
+
     // A TTC safety STOP owns one complete rolling period. Its prediction
     // decelerates from the current real speed before becoming stationary; the
     // planning permission returns only after all 20 x 0.1 s frames elapsed.

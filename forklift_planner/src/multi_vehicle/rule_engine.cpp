@@ -920,6 +920,17 @@ bool RuleEngine::needsPassageClearance(const VehicleAgent& entrant, const Vehicl
         // Do not merge in front of a truck that already has the right-hand
         // approach. Its final bend provides no room to overtake.
         if (other.mission_phase == MissionPhase::TO_A1 &&
+            source.y > mp_.y5() - 0.1 && source.y < mp_.y6() + 0.1 &&
+            other.track.path().front().y > mp_.y5() - 0.1 && other.track.path().front().y < mp_.y6() + 0.1 &&
+            position.y < mp_.y6() + clearance && other.path_s < 2 * mp_.corridor_height) {
+            // Both sets of bays feed the same bend from parallel lanes.
+            // A simultaneous launch lets the nose on the inside cut in
+            // ahead of an already admitted truck while it is still turning.
+            for (const auto& zone : findConflictZones(entrant, other))
+                if (zone.aabb_min_y < mp_.y7() && zone.aabb_max_y > mp_.y6() &&
+                    zone.s_other_exit >= other.path_s) return true;
+        }
+        if (other.mission_phase == MissionPhase::TO_A1 &&
             !requiresA1OwnerAtLaunch(entrant.current_slot, false) &&
             !requiresA1OwnerAtLaunch(other.current_slot, false) &&
             position.y < mp_.y6() && entrant.remainingS() <= other.remainingS() + 1.0 &&
@@ -964,6 +975,21 @@ bool RuleEngine::needsPassageClearance(const VehicleAgent& entrant, const Vehicl
                 zone.s_other_enter > other.path_s + 1.8) continue;
             if (zone.aabb_min_y < mp_.y7() && zone.s_self_exit - zone.s_self_enter > 0.15)
                 return true;
+        }
+    } else if (entrant.mission_phase == MissionPhase::TO_A1 && other.mission_phase == MissionPhase::TO_B &&
+               entrant.track.path().front().y < mp_.y4() + 0.1) {
+        // Keep the nose out of the cross aisle while an eastbound drop-off
+        // is crossing the spine. A creep command can otherwise enter the
+        // parking sweep between two TTC updates and block both trucks.
+        const auto here = entrant.track.poseAtS(entrant.path_s);
+        const auto crossing = other.track.poseAtS(other.path_s);
+        const double target_y = other.track.path().back().y;
+        if (here.y >= mp_.y5() && here.y < mp_.y5() + mp_.body_front_ext() &&
+            crossing.y < mp_.y6() && target_y > mp_.y4() + clearance && target_y < mp_.y7() - clearance) {
+            for (const auto& zone : findConflictZones(entrant, other))
+                if (zone.aabb_min_y > mp_.y5() && zone.s_self_enter - entrant.path_s < brake + clearance &&
+                    zone.s_other_enter - other.path_s < mp_.corridor_height &&
+                    zone.s_other_exit >= other.path_s) return true;
         }
     } else if (entrant.mission_phase == MissionPhase::TO_B && other.mission_phase == MissionPhase::TO_B &&
                entrant.path_s < other.path_s && entrant.track.path().back().y < mp_.y4() + 0.1 &&
@@ -3130,7 +3156,7 @@ void RuleEngine::decide(std::vector<VehicleAgent>& vehicles, double dt,
         // The ordinary TTC action is frozen for this period. A following
         // truck can still reach a narrow entry between successive plans.
         for (auto& v : vehicles) {
-            if (v.mission_phase != MissionPhase::TO_B) continue;
+            if (v.mission_phase != MissionPhase::TO_B && v.mission_phase != MissionPhase::TO_A1) continue;
             for (const auto& other : vehicles) {
                 if (other.mission_phase == MissionPhase::TO_B && needsPassageClearance(v, other, dt)) {
                     applyActionRequest(v, VehicleAction::STOP, "passage_clearance", other.id);

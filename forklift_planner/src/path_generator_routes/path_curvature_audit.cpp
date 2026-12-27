@@ -178,11 +178,11 @@ bool auditMotion(const RouteAudit& route, const MapParam& mp, const MultiVehicle
   for (size_t i = 1; i < route.path.size(); ++i)
     if (route.path[i].type != route.path[i - 1].type) ++cusps;
   bool valid = true;
-  while (s < track.length() - 1e-9 && ++ticks < 10000) {
+  while ((s < track.length() - 1e-9 || speed > 1e-9) && ++ticks < 10000) {
     const double cap = track.speedLimit(s, speed, dt, cfg.max_decel, cfg.nominal_speed);
     const double next = std::clamp(cap, speed - cfg.max_decel * dt, speed + cfg.max_accel * dt);
     const double end = s + dt * next;
-    if (next < 1e-9) ++stops;
+    if (next < 1e-9 && s < track.length() - 1e-9) ++stops;
     if (speed > 1e-9 && next > 1e-9 && track.typeAtS(s) != track.typeAtS(end)) valid = false;
     rate = std::max(rate, std::abs(track.steeringAt(end) - track.steeringAt(s)) / dt);
     angle = std::max(angle, std::abs(track.steeringAt(end)));
@@ -191,8 +191,7 @@ bool auditMotion(const RouteAudit& route, const MapParam& mp, const MultiVehicle
     s = end;
     speed = next;
   }
-  brake = std::max(brake, speed / dt);
-  valid = valid && std::abs(track.length() - s) < 1e-8 && stops == cusps &&
+  valid = valid && speed <= 1e-9 && std::abs(track.length() - s) < 1e-8 && stops == cusps &&
           angle <= mp.max_steer_angle + 1e-8 && rate <= mp.max_steer_rate + 1e-8 &&
           accel <= cfg.max_accel + 1e-8 && brake <= cfg.max_decel + 1e-8;
   out << route.direction << ',' << route.slot << ',' << ticks << ',' << cusps << ',' << stops

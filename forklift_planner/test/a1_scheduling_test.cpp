@@ -253,6 +253,63 @@ int main() {
     }
 
     A1Coordinator handoff = makeCoordinator(map_param, config);
+    {
+        auto gate = makeCoordinator(map_param, config);
+        auto state = gate.snapshot();
+        state.future_a1_commitment = commitment(30, 1);
+        gate.restore(state);
+        std::vector<VehicleAgent> group{requestVehicle(30, 1), requestVehicle(20, 2)};
+        auto& owner = group.front();
+        owner.current_slot = 30;
+        owner.pending_dropoff_valid = true;
+        owner.pending_dropoff_slot = 12;
+        owner.pending_dropoff_track = owner.track;
+        owner.a1_departure_priority_until_s = 1;
+        auto& follower = group.back();
+        follower.current_slot = 63;
+        follower.track.set({{2.15, 3.4, 1.57, WpType::FORWARD}, {2.15, 4.1, 1.57, WpType::FORWARD}});
+        follower.track.setMotionLimits(map_param, config.lat_accel_max);
+        int stopped = -1;
+        const auto record = [&](VehicleAgent& v, VehicleAction action, const std::string&, int) {
+            if (action == VehicleAction::STOP) stopped = v.id;
+        };
+        gate.enforceA1EntryControl(group, 0.1, record);
+        if (stopped != 20) return fail("upper parking approach did not keep the bend clear");
+        owner.pending_dropoff_slot = 35;
+        stopped = -1;
+        gate.enforceA1EntryControl(group, 0.1, record);
+        if (stopped != -1) return fail("unrelated parking approach blocked the bend");
+        VehicleAgent parked = requestVehicle(40, 2);
+        parked.mode = VehicleMode::DWELL;
+        parked.mission_phase = MissionPhase::UNLOAD_DWELL;
+        parked.current_slot = 12;
+        group.push_back(parked);
+        gate.enforceA1EntryControl(group, 0.1, record);
+        if (stopped != 20) return fail("waiting pickup in upper bay lost its exit");
+    }
+    {
+        auto pairs = makeCoordinator(map_param, config);
+        std::vector<VehicleAgent> group{departingOwner(30), requestVehicle(10, 2), requestVehicle(20, 5)};
+        group[1].track.setMotionLimits(map_param, config.lat_accel_max);
+        seedDepartureTransaction(pairs, 30, 2, 10, 1);
+        seedDepartureTransaction(pairs, 30, 2, 20, 1);
+        auto state = pairs.snapshot();
+        state.reserved_a1_commitment = commitment(10, 1);
+        state.departure_clusters.at({20, 30}).owner_release_exit_s = 1.5;
+        pairs.restore(state);
+        group[0].a1_departure_committed = false;
+        group[0].path_s = 1.0;
+        pairs.refreshDepartureClusterCommitments(group);
+        if (pairs.departureClusters().size() != 2) return fail("release at the exact boundary");
+        group[0].path_s = 1.1;
+        pairs.refreshDepartureClusterCommitments(group);
+        if (pairs.departureClusters().size() != 1 || pairs.futureA1Commitment().owner_id != 30 ||
+            pairs.reservedA1Commitment().owner_id != 10) return fail("pair release changed owner or reservation");
+        group[0].path_s = 1.6;
+        pairs.refreshDepartureClusterCommitments(group);
+        if (!pairs.departureClusters().empty() || pairs.futureA1Commitment().owner_id != 10)
+            return fail("last exit did not promote the original reservation");
+    }
     for (bool real : {false, true}) {
         MultiVehicleConfig settings = config;
         settings.real_mode = real;

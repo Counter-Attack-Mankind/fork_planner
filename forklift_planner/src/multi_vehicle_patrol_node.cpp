@@ -2376,7 +2376,10 @@ private:
                 }
             }
 
-            if (v.path_s >= v.track.length() - 1e-9) {
+            // With s[k+1] = s[k] + dt*v[k+1], the last moving sample
+            // belongs to the leg. Enter service on the next, stopped sample.
+            if (v.path_s >= v.track.length() - 1e-9 &&
+                (!v.track.hasMotionLimits() || v.current_speed <= 1e-9)) {
                 handleLegArrival(v);
                 // 批处理(长测)里关掉每次到位的 INFO——24h×8车×数千任务=2万+条,会把
                 // 关键的"首撞/首楔"现场 dump 在 rosout 滚动里冲掉。实时/RViz 模式保留。

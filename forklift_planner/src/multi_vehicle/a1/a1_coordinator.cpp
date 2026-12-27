@@ -179,7 +179,8 @@ A1Coordinator::ArrivalSummary A1Coordinator::predictA1Arrivals(
     const auto trackTime = [&](VehicleAgent preview,
                                double time_limit) -> double {
         if (preview.track.empty()) return -1.0;
-        if (preview.path_s >= preview.track.length() - 1e-9) return 0.0;
+        if (preview.path_s >= preview.track.length() - 1e-9)
+            return preview.track.hasMotionLimits() && preview.current_speed > 1e-9 ? dt : 0.0;
         const int max_steps = std::max(
             0, static_cast<int>(std::ceil(std::max(0.0, time_limit) / dt)));
         for (int step = 1; step <= max_steps; ++step) {
@@ -200,7 +201,7 @@ A1Coordinator::ArrivalSummary A1Coordinator::predictA1Arrivals(
                 preview.path_s + preview.current_speed * dt);
             if (preview.path_s <= old_s + 1e-12) return -1.0;
             if (preview.path_s >= preview.track.length() - 1e-9) {
-                return static_cast<double>(step) * dt;
+                return (step + int(preview.track.hasMotionLimits())) * dt;
             }
         }
         return -1.0;
@@ -1339,6 +1340,22 @@ void A1Coordinator::refreshDepartureClusterCommitments(
             it = eraseWithEvent(it, "INVALIDATE", "vehicle_missing");
             continue;
         }
+        // The transaction still belongs to the current owner up to the
+        // last exit above. A reserved waiter's own stop expires only once
+        // its frozen exit AND all remaining body conflicts have cleared.
+        if (!cfg_.real_mode && commitment.active && reserved_a1_commitment_.valid() &&
+            reserved_a1_commitment_.owner_id == other->id &&
+            reserved_a1_commitment_.owner_path_gen == other->path_gen &&
+            other->active() && other->mission_phase == MissionPhase::TO_A1 &&
+            other->track.hasMotionLimits() && other->path_gen == commitment.other_path_gen &&
+            owner->active() && owner->mission_phase == MissionPhase::TO_B &&
+            owner->path_gen == commitment.owner_path_gen && !owner->a1_departure_committed &&
+            departureClusterCleared(owner->path_s, commitment.owner_release_exit_s) &&
+            dependencies_.current_conflict_zones &&
+            dependencies_.current_conflict_zones(*owner, *other).empty()) {
+            it = eraseWithEvent(it, "RELEASE", "reserved_pair_fully_clear");
+            continue;
+        }
         if (!commitment.active) {
             commitment.active = true;
             logDepartureCluster(coord_log_sink_, "CREATE",
@@ -1521,17 +1538,24 @@ void A1Coordinator::enforceA1EntryControl(
         formal->pending_dropoff_valid &&
         !formal->pending_dropoff_track.empty() &&
         formal->a1_departure_priority_until_s > 1e-9;
-    // A waiter stopped in the top bend can block a reserved B8/B9 departure
-    // before the two vehicles reach the protected A1 exit. Keep its nose
-    // below the aisle until the corresponding service handoff.
+    // The upper bend is also swept by a loaded parking manoeuvre.
+    // Protect it for both the pickup origin and the known drop-off.
     const auto needs_top_aisle = [&](const FutureA1Commitment& commitment) {
         const auto* candidate = commitment.valid() ? agentById(vehicles, commitment.owner_id) : nullptr;
         return candidate && requestIdentityMatches(*candidate, commitment.owner_path_gen) &&
-               requiresA1OwnerAtLaunch(candidate->current_slot, cfg_.real_mode);
+               (requiresA1OwnerAtLaunch(candidate->current_slot, cfg_.real_mode) ||
+                (candidate->pending_dropoff_valid && requiresA1OwnerAtLaunch(candidate->pending_dropoff_slot, false)) ||
+                (candidate->mission_phase == MissionPhase::TO_B && requiresA1OwnerAtLaunch(candidate->target_slot, false)));
     };
     const bool top_request = !cfg_.real_mode &&
         (needs_top_aisle(future_a1_commitment_) || needs_top_aisle(reserved_a1_commitment_));
-    if (formal_ready && !top_request) return;
+    // A reservation is installed on departure. At that instant a follower
+    // already in the bend cannot brake back behind a parked upper pickup.
+    const bool pending_top = !cfg_.real_mode && !reserved_a1_commitment_.valid() &&
+        std::any_of(vehicles.begin(), vehicles.end(), [](const VehicleAgent& v) {
+            return v.mission_phase == MissionPhase::UNLOAD_DWELL && requiresA1OwnerAtLaunch(v.current_slot, false);
+        });
+    if (formal_ready && !top_request && !pending_top) return;
 
     const int blocker_id = future_a1_commitment_.valid()
         ? future_a1_commitment_.owner_id
@@ -1549,7 +1573,7 @@ void A1Coordinator::enforceA1EntryControl(
         double stop_s = std::max(
             0.0, vehicle.track.length() - map_param_.body_front_ext() -
                      std::max(0.0, cfg_.a1_stop_margin));
-        const bool protect_turn = top_request && vehicle.track.hasMotionLimits() &&
+        const bool protect_turn = (top_request || pending_top) && vehicle.track.hasMotionLimits() &&
             !requiresA1OwnerAtLaunch(vehicle.current_slot, false) &&
             (!formal || formal->id != vehicle.id);
         if (formal_ready && !protect_turn) continue;

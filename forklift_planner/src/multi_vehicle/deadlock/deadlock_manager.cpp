@@ -588,7 +588,9 @@ void DeadlockManager::update(const std::vector<VehicleAgent>& vehicles, const st
             const double tolerance = std::max(0.005, config_.path_validation_step);
             
             // 已经到达本次固定退让目标，则低优先级车强制静止 2 秒。
-            if (retreat->path_s <=transaction_.retreat_target_s + tolerance) 
+            const bool simulated = !config_.real_mode && retreat->track.hasMotionLimits();
+            if (retreat->path_s <= transaction_.retreat_target_s + (simulated ? 1e-9 : tolerance) &&
+                (!simulated || retreat->current_speed <= 1e-9))
             {
                 const bool returned_to_b_start =
                     retreat->slot_departure_clear_s > 0.0 &&
